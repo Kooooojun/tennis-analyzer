@@ -1,0 +1,7 @@
+[tool.ruff]
+extend-exclude = ["third_party"]
+
+[tool.ruff.lint]
+# ruff defaults (E4, E7, E9, F) minus pure-style rules that this repo's compact one-line style trips ~2500 times
+# (`if x: y`, `a = 1; b = 2`, lambda assignment, `l` names, `import a, b`, sys.path-before-import).
+ignore = ["E401", "E402", "E701", "E702", "E731", "E741"]

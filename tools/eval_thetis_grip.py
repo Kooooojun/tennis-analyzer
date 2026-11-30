@@ -2,7 +2,7 @@
 用法：.venv/bin/python tools/eval_thetis_grip.py   （需要 work/thetis 的 interp60 姿態與 testset/labels/thetis_bh_grip.csv；只在本機）
 切分單位是受試者：奇偶對分（一半選門檻、另一半只測一次）與留一受試者。門檻只在訓練受試者的「雙腕可見度≥0.5」拍上選。
 決策（事先定）：可見度≥0.5 子集樣本外 ≥85% 且 Wilson 95% 下界 ≥78% 且覆蓋 ≥40% 才在 kind.py 加 grip。"""
-import csv, json, os, sys
+import csv, os, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 from eval_thetis import EYE, SIZE, load, peak

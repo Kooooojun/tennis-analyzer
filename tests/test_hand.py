@@ -6,7 +6,7 @@ import json, sys, numpy as np
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 from metrics import measure_full, measure_clip, guess_hand
-from common import ROOT, load_profiles, profile_for
+from common import ROOT, profile_for
 
 NAMES = ROOT / "testset/labels/private_names.json"  # 檔名留在私有檔，公開 repo 只有別名
 PN = json.load(open(NAMES, encoding="utf-8")) if NAMES.exists() else dict(wall_a=["?"], wall_dir="?", wall_strokes="?")

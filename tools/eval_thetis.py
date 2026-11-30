@@ -6,7 +6,7 @@
 list_first.txt／list_rest.txt（影片檔名清單，每行一支）、eye_hands.json（可無）。
 mode: native18（18 fps 姿態直接當 60 fps 餵）、dup60（ffmpeg fps=60 重複影格後再跑姿態）、interp60（18 fps 姿態線性內插到 60 fps）。
 THETIS 只在本機測試，結果與影格都不進 git（資料集：Gourgari et al. 2013）。"""
-import glob, json, os, re, sys
+import json, os, re, sys
 import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 from metrics import hand_gate, arm_checks, _scale

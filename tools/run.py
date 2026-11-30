@@ -12,7 +12,7 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if not a: sys.exit("usage: python tools/run.py <script> [args...] | open <file>")
     if a[0] == "open":
-        if len(a) != 2 or not Path(a[1]).exists(): sys.exit(f"usage: python tools/run.py open <file>  (file must exist)")
+        if len(a) != 2 or not Path(a[1]).exists(): sys.exit("usage: python tools/run.py open <file>  (file must exist)")
         sys.exit(0 if webbrowser.open(Path(a[1]).resolve().as_uri()) else 1)  # a file:// URL: a bare relative path is unreliable on Windows
     py = venv_python(R)
     if not py.is_file(): sys.exit("run python setup.py first")

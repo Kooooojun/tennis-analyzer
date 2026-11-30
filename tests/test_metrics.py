@@ -68,7 +68,6 @@ print("prep-window tests ok")
 
 # --- knee view gate (testset/results/knee-view-gate_pred.md) ---
 from metrics import cam_az, measure_clip, arm_checks, KNEE_VIEW_MIN
-from common import KEEP
 CJ = dict(ls=1, rs=2, lh=7, rh=8)  # CLIP layout
 
 

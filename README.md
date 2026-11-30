@@ -76,6 +76,15 @@ py -3.12 setup.py
    - 側面機位的 2D 膝角最接近真值，看正面 2D 和兩機 3D 各離它多遠。
    - 看 `knee_warn` 旗標是否真的抓到兩機差很大的那些拍。
 
+## 開發：commit 前跑 lint
+
+```
+pip install ruff==0.8.6    # 跟 CI 同版本
+ruff check .               # 必須 0 錯；設定在 pyproject.toml
+```
+
+CI 的 `lint` job 會跑同一個指令，失敗就擋合併。
+
 ## 資料夾
 
 | 路徑 | 內容 | 進 git |
