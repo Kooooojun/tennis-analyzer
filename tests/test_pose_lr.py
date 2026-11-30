@@ -227,4 +227,52 @@ for case, make, sides, intervals, noise in (
         if changed:
             failures[case, sigma] = f"{changed}/{trials} changed"
 assert not failures, failures
+# Upper-body flicker (METHOD 6): elbows and wrists trade places back and forth >= 3 times within 0.25 s gaps while the
+# legs keep their labels. Stable correct labels on both sides anchor every frame inside; the shoulders, apart and
+# steady, keep theirs.
+arms = ([13, 15, 17, 19, 21], [14, 16, 18, 20, 22])
+def flicker(x, spans=((30, 34), (36, 39), (41, 44))):
+    for start, end in spans: exchange(x, *arms, start, end)
+p, w = body(80); expected, expectedw = p.copy(), w.copy()
+for x in (p, w): flicker(x)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == expected.tobytes() and b.tobytes() == expectedw.tobytes(), "upper-body flicker"
+assert all(x.tobytes() == y.tobytes() for x, y in zip(correct_lr(a, b, 1), (a, b))), "flicker repair is idempotent"
+p, w = body(80); expected = p.copy()
+flicker(p)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == expected.tobytes() and b.tobytes() == w.tobytes(), "flicker only in the image"
+
+# The world arms follow only when the image repair is there too: a 3D-only flicker (clean image) stays untouched.
+p, w = body(80)
+flicker(w)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == p.tobytes() and b.tobytes() == w.tobytes(), "flicker only in the world"
+
+# A change of person inside the run, or anchors whose arms are barely seen, give no trustworthy side: leave it.
+for kind in ("person", "anchor_vis"):
+    p, w = body(80)
+    for x in (p, w): flicker(x)
+    if kind == "person": p[37:, :, 0] += 2
+    else: p[[17, 56], 13:23, 2] = 0.1
+    a, b = correct_lr(p, w, 1)
+    assert a[18:57].tobytes() == p[18:57].tobytes(), kind
+
+# Legs that flip inside the run mean a person change or a whole-body jump, not an arm flicker: leave it.
+p, w = body(80)
+for x in (p, w): flicker(x); exchange(x, [25, 27], [26, 28], 37, 38)
+a, b = correct_lr(p, w, 1)
+assert a[26:46].tobytes() == p[26:46].tobytes(), "flicker with a leg flip"
+
+# Anchors that disagree (the arms stay reversed after the run) give no side to unify to.
+p, w = body(80)
+for x in (p, w): flicker(x, ((30, 34), (36, 39), (41, 80)))
+a, b = correct_lr(p, w, 1)
+assert a[26:].tobytes() == p[26:].tobytes(), "flicker without a return"
+
+# The run must start and end inside the clip with anchors on both sides.
+p, w = body(80)
+for x in (p, w): flicker(x, ((2, 6), (8, 11), (13, 16)))
+a, b = correct_lr(p, w, 1)
+assert a[:20].tobytes() == p[:20].tobytes(), "flicker at the clip start"
 print("ok")

@@ -114,7 +114,7 @@ def describe(lm, img):
     return dict(pos=(hp[0] / H, hp[1] / H), scale=L / H, color=lab)
 
 
-METHOD = "5"  # bump when the pose algorithm changes: prep.py re-runs pose when work/<video>/pose_method.txt differs
+METHOD = "6"  # bump when the pose algorithm changes: prep.py re-runs pose when work/<video>/pose_method.txt differs
 CROP_SIDE, CROP_MIN, TILE, TILE_EVERY = 640, 360, 600, 5  # crop scaled to 640 px; box >= 360 px; 600 px search tiles, searched every 5th frame
 
 
@@ -327,6 +327,62 @@ def _isolated_arm_swaps(P, W, aspect, fps):
                 yield f, 1
 
 
+def _flicker_runs(P, aspect, fps):
+    """(first, last) transition frames of >= 3 elbow-and-wrist label trades with the hands apart, chained within 0.5 s, every
+    one within 0.25 s of the previous, and no leg pair trading places across the chain (a person change or whole-body jump).
+    The tight spacing keeps two long reversals around a brief correct run out: those have no trustworthy side."""
+    q = P[:, [[13, 14], [15, 16]], :2] * (aspect, 1)
+    legs = P[:, _LOWER, :2] * (aspect, 1)
+    _, L = hip_torso(P, aspect)
+    gap = np.linalg.norm(q[:, 1, 0] - q[:, 1, 1], axis=1)
+    with np.errstate(invalid="ignore"):
+        arm = ((_pair_distance(q[1:, :, ::-1], q[:-1]) < 0.5 * _pair_distance(q[1:], q[:-1])).all(1)
+               & (gap[:-1] > 0.3 * L[:-1]) & (gap[1:] > 0.3 * L[1:]))
+        leg = (_pair_distance(legs[1:, :, ::-1], legs[:-1]) < _pair_distance(legs[1:], legs[:-1])).any(1)
+    run = []
+    for e in [*(np.flatnonzero(arm) + 1), None]:
+        if run and (e is None or e - run[-1] > max(1, round(0.5 * fps))):
+            if len(run) >= 3 and max(np.diff(run)) <= max(1, round(0.25 * fps)) and not leg[run[0] - 1:run[-1]].any():
+                yield run[0], run[-1]
+            run = []
+        if e is not None: run.append(e)
+
+
+def _unify(X, pairs, lo, hi):
+    """Frames lo..hi-1 whose (left, right) `pairs` should trade places together: the most continuous keep/trade path with
+    frames lo-1 and hi kept as they are. None when unseen frames or the anchors disagree (the path would rather end reversed)."""
+    x = X[lo - 1:hi + 1][:, np.array(pairs).T]  # (frame, side, joint, xyz)
+    if not np.isfinite(x).all(): return None
+    o = np.stack([x, x[:, ::-1]], 1)
+    step = np.linalg.norm(o[1:, None] - o[:-1, :, None], axis=-1).sum((-1, -2))  # (frame, previous state, state)
+    cost, back = np.array([0, np.inf]), []
+    for c in step:
+        total = cost[:, None] + c; back.append(total.argmin(0)); cost = total.min(0)
+    if cost[1] < cost[0]: return None
+    s = [0]
+    for b in reversed(back): s.append(b[s[-1]])
+    return np.array(s[::-1][1:-1], bool)
+
+
+def _repair_flicker(p, w, aspect, fps):
+    """Upper-body flicker: the arms (elbows with hands) follow the stable image labels on both sides of the run. World arms
+    change only on frames the image changes and their own continuity agrees with. Shoulders are left as they are."""
+    pad = max(1, round(0.2 * fps))
+    arms, left, right = [[13, 14], [15, 16]], [13, 15, 17, 19, 21], [14, 16, 18, 20, 22]
+    cut = jumps(p, aspect)
+    for first, last in list(_flicker_runs(p, aspect, fps)):
+        lo, hi = first - pad, last + pad
+        if lo < 1 or hi >= len(p) or cut[lo - 1:hi].any(): continue  # a change of person has no common side
+        if not (p[[lo - 1, hi]][:, arms, 2].max(2) >= 0.5).all(): continue  # each anchor shows one of each arm pair
+        swap = _unify(p[..., :2] * (aspect, 1), arms, lo, hi)
+        if swap is None or not swap.any(): continue  # no agreeing anchors: touch nothing
+        world = _unify(w, arms, lo, hi)
+        for X, m in ((p, swap), (w, None if world is None else swap & world)):
+            if m is None or not m.any(): continue
+            f = np.flatnonzero(m) + lo
+            X[np.ix_(f, left + right)] = X[np.ix_(f, right + left)]
+
+
 def correct_lr(P, W, aspect, fps=60):
     """Repair supported label reversals offline, before fps interpolation when running pose_full."""
     p, w = P.copy(), W.copy()
@@ -391,6 +447,7 @@ def correct_lr(P, W, aspect, fps=60):
     for f, first in dict(_isolated_arm_swaps(p, W, aspect, fps)).items():
         pairs = _UPPER[first:]
         p[f, pairs.ravel()] = p[f, pairs[:, ::-1].ravel()]
+    _repair_flicker(p, w, aspect, fps)
     return p, w
 
 
