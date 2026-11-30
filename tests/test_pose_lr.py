@@ -243,6 +243,21 @@ flicker(p)
 a, b = correct_lr(p, w, 1)
 assert a.tobytes() == expected.tobytes() and b.tobytes() == w.tobytes(), "flicker only in the image"
 
+# The world arms follow only when the image repair is there too: a 3D-only flicker (clean image) stays untouched.
+p, w = body(80)
+flicker(w)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == p.tobytes() and b.tobytes() == w.tobytes(), "flicker only in the world"
+
+# A change of person inside the run, or anchors whose arms are barely seen, give no trustworthy side: leave it.
+for kind in ("person", "anchor_vis"):
+    p, w = body(80)
+    for x in (p, w): flicker(x)
+    if kind == "person": p[37:, :, 0] += 2
+    else: p[[17, 56], 13:23, 2] = 0.1
+    a, b = correct_lr(p, w, 1)
+    assert a[18:57].tobytes() == p[18:57].tobytes(), kind
+
 # Legs that flip inside the run mean a person change or a whole-body jump, not an arm flicker: leave it.
 p, w = body(80)
 for x in (p, w): flicker(x); exchange(x, [25, 27], [26, 28], 37, 38)

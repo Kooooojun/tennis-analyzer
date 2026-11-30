@@ -369,9 +369,11 @@ def _repair_flicker(p, w, aspect, fps):
     change only on frames the image changes and their own continuity agrees with. Shoulders are left as they are."""
     pad = max(1, round(0.2 * fps))
     arms, left, right = [[13, 14], [15, 16]], [13, 15, 17, 19, 21], [14, 16, 18, 20, 22]
+    cut = jumps(p, aspect)
     for first, last in list(_flicker_runs(p, aspect, fps)):
         lo, hi = first - pad, last + pad
-        if lo < 1 or hi >= len(p): continue
+        if lo < 1 or hi >= len(p) or cut[lo - 1:hi].any(): continue  # a change of person has no common side
+        if not (p[[lo - 1, hi]][:, arms, 2].max(2) >= 0.5).all(): continue  # each anchor shows one of each arm pair
         swap = _unify(p[..., :2] * (aspect, 1), arms, lo, hi)
         if swap is None or not swap.any(): continue  # no agreeing anchors: touch nothing
         world = _unify(w, arms, lo, hi)
