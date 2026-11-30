@@ -19,10 +19,12 @@ Reply to the user in the language they write in. The page and reel text are Trad
 ## 1. Prepare
 
 ```
-python tools/run.py prep.py <s> [people]
+python tools/run.py prep.py <s> [people] [near]
 ```
 
 `people` 是追蹤人數（預設 2，可用 1–4）。每支影片會在 `work/<s>/<video>/` 產生 proxy、音訊、每人的姿態、擊球聲、球軌（`ball.npy`，RacketVision）及事件（`events.npy`，聲音經任一人的手速確認，再由球軌估計聲音延遲並扣掉；延遲存在 `lag.txt`，log 在 `events.log`）；`videos.json` 固定影片順序。姿態單人約即時，多人約半速。
+
+`near`：雙人對打、只分析鏡頭近端那人（網對面是教練、教練的拍丟掉）時才加，例如 `prep.py <s> 2 near`。使用者沒說清楚是不是這種片，先問。它會在每支影片寫 `near_only.txt`，讓 `events.py` 多收「寬頻聲不夠、但和近端正常擊球一樣大聲、手腕有揮」的拍，只加不刪；切換只重算事件。兩支雙人調參片漏掉近端的拍從 9/47 降到 5/47，教練的拍仍 1/36（沒有獨立驗證）。對牆或單人練習片不要加：硬開時對牆影片 B、C 各多收 1 個錯。
 
 追球只推論第一輪擊球候選附近的原批次，窗外全 NaN；無候選時不載入或執行模型，仍解碼整片以保留輸出長度。省時幅度隨候選密度而變：研究中 Apple GPU 的對牆片耗時為全片 26.74%，30 fps 開發片為 62.77%（各一次，非通用速度保證，見 [視窗研究](../../../docs/research/ball-windows-continuity.md)）。全片推論參考值：Apple GPU 約每秒影片 2.4 秒；CPU 約 60–70 秒（僅 CI 機器量過）；CUDA 預期約 1–2 秒（未實測），直式約為橫式 4 倍。新版耗時要依候選批次估算；CPU 的 prep 提示會列出待推論格數，實際裝置與平均 ms/frame 見 `ball.log`。在背景執行並告知使用者預估；可中斷續跑。聲音或任一姿態軌更新時會重算球軌；輸入未更新的舊全片球軌仍可沿用。
 

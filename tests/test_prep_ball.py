@@ -97,6 +97,16 @@ class CacheTests(unittest.TestCase):
                 calls.clear()
                 prep.main(["sample", "2"])
                 self.assertEqual(calls, [])
+                # near-only (doubles, keep the near player): switching it on or off redoes events only; a dir without it is untouched
+                marker = d / "near_only.txt"; self.assertFalse(marker.exists())
+                prep.main(["sample", "2", "near"])
+                self.assertEqual(calls, ["events.py"]); self.assertTrue(marker.is_file())
+                calls.clear(); prep.main(["sample", "2", "near"]); self.assertEqual(calls, [])
+                prep.main(["sample", "2"])
+                self.assertEqual(calls, ["events.py"]); self.assertFalse(marker.exists())
+                calls.clear(); prep.main(["sample", "2"]); self.assertEqual(calls, [])
+                with self.assertRaises(SystemExit): prep.main(["sample", "2", "nearby"])
+                self.assertEqual(calls, []); self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__": unittest.main()

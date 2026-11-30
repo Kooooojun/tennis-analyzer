@@ -1,4 +1,5 @@
-# usage: python tools/prep.py <session> [people]   e.g. python tools/prep.py 2026-11-05   (people = max people to track, default 2)
+# usage: python tools/prep.py <session> [people] [near]   e.g. python tools/prep.py 2026-11-05   (people = max people to track, default 2;
+# near = doubles where only the near player is analysed: events.py also keeps weak-band sounds as loud as their hits, see events.py)
 # For every video in videos/<session>/: 60fps proxy (540x960 portrait, 960x540 landscape), high-passed audio, pose (one file per tracked person), hit sounds, ball track, hit events (sound and pose, or pose and ball;
 # the per-video sound lag in lag.txt, events.py's log in events.log).
 # Wrist motion per hit (match.py) runs in candidates.py, once the racket hand of each person is known.
@@ -19,7 +20,7 @@ CPU_S_PER_FRAME = 1.1  # ball.py on CPU: 1.0-1.2 s/frame measured on 2-4 vCPU CI
 
 
 def usage():
-    sys.exit("usage: python tools/prep.py <session> [people]  (folder under videos/)")
+    sys.exit("usage: python tools/prep.py <session> [people] [near]  (folder under videos/)")
 
 
 def run(cmd, log=None, out=None):
@@ -137,6 +138,8 @@ def main(argv):
     except ValueError:
         N = 0
     if N < 1: sys.exit(f"people must be a whole number >= 1, got {argv[1]}")
+    if argv[2:] not in ([], ["near"]): usage()
+    near = argv[2:] == ["near"]
     src = R / "videos" / S
     if not src.is_dir(): usage()
     need_ffmpeg()
@@ -247,6 +250,11 @@ def main(argv):
             with tempfile.TemporaryDirectory(prefix="ball_windows_") as tmp:
                 wp = Path(tmp) / "windows.npy"; np.save(wp, windows)
                 py("ball.py", D / "proxy.mp4", D / "ball.npy", "--windows", wp, out=D / "ball.log")
+        marker = D / "near_only.txt"  # events.py reads it; switching the mode redoes events only
+        if near != marker.is_file():
+            if near: write_text(marker, "near\n")
+            else: delete(marker)
+            delete(D / "events.npy")
         if old_silent or stale(D / "events.npy", sounds, ball, *poses):
             py("events.py", sounds, ball, pose, D / "events.npy", out=D / "events.log")
     write_text(W / "videos.json", json.dumps(names) + "\n")

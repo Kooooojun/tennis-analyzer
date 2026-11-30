@@ -13,6 +13,9 @@
 # With several tracked people (pose_t1.npy.. next to pose.npy) any tracked person's fast wrist confirms a hit; people the
 # pose model never sees (far doubles players) still cannot confirm theirs. A wrist is not trusted while its person's hip
 # jumps (HIP): the pose model hopping between bodies or body parts makes most false hits at rest.
+# near_only.txt next to pose.npy (prep.py <s> <people> near: doubles where only the near player is analysed) also keeps a sound
+# below BB that is about as loud (pk) as the near player's normal hits, with the wrist swinging. It only adds hits away from
+# normal ones. Forced on, 對牆影片 B/C each gained a false hit, so it stays off unless asked for (docs/research/near-only-mode.md).
 import sys, warnings
 from pathlib import Path
 import numpy as np
@@ -32,6 +35,7 @@ GAP, K = 4, 4  # ball turns: fill ball gaps up to 4 frames; velocity compared ov
 DV_MIN = 0.008 # min velocity change, frame heights per frame (~3 m/s; gravity adds ~0.0013 per 4 frames)
 NEAR = 0.15    # ball-to-wrist distance in frame heights
 VIS = 0.3
+LOUD = 2.0     # dB below the median pk of the normal hits, near-only mode; 1-3 (or -26..-30 dB absolute) gave the same result
 # IMG_8460 / IMG_8557 labeled contacts: peak speed p10 8.6 / 10.9, directional turn speed p25 9.3 / 6.7.
 # Labeled peak offsets p10..p90 were -9.3..6 / -11..6.4 frames. Round out for the 60 fps proxy.
 POSE_HAND, POSE_BEFORE, POSE_AFTER = 6.0, 12, 8
@@ -141,14 +145,16 @@ def estimate_lag(hit_t, turns, lo=-3, hi=15, default=LAG):
     return int(round(np.median(d)))
 
 
-def pick(rows, hand, lag=LAG, slack=0, who=None, low=True, source_fps=FPS):
+def pick(rows, hand, lag=LAG, slack=0, who=None, low=True, source_fps=FPS, near=False):
     """rows (t, pk, on, bb) from hits.py, hand speed per frame -> [(t - lag, pk, on)] for the hits.
     The hand window runs from 6 frames before contact (12 below 50 source fps) up to 2 after; `slack` widens it back
     in time when the lag is not known yet. `who` (per frame, from hands(.., who=True)) is whose wrist that was: a PAIR
     is only merged when it is the same person (two players can hit 0.7 s apart at the net). low=False skips the slow tier.
     Below 50 source fps, use sustained speed over 0.2 s: isolated interpolated pose spikes must not win sound suppression.
     Calibrate that statistic from broadband moving candidates (at least 10), bounded to 3..HAND; otherwise keep HAND.
-    A gate <=HAND_LO intentionally disables the slow tier. Callers must verify pose_method >=2 before passing low source fps."""
+    A gate <=HAND_LO intentionally disables the slow tier. Callers must verify pose_method >=2 before passing low source fps.
+    near=True (final pass only) adds weak-band sounds at least as loud as the normal hits' median pk - LOUD, more than PAIR
+    from every hit kept so far."""
     def fast(t):
         f = int(round(t * FPS)) - lag; a = max(0, f - (12 if source_fps < 50 else 6) - slack); w = hand[a:max(0, f + 3)]
         if not len(w) or np.isnan(w).all(): return 0.0, -1
@@ -175,7 +181,12 @@ def pick(rows, hand, lag=LAG, slack=0, who=None, low=True, source_fps=FPS):
     for r in sorted(cand, key=lambda r: -r[2]):
         if low and HAND_LO <= r[4] < gate and r[3] >= BB_LO and len(ts) and RALLY[0] <= np.abs(ts - r[0]).min() <= RALLY[1] \
                 and all(abs(r[0] - q[0]) > PAIR for q in hits): hits.append(r)
-    return [(t - lag / FPS, pk, on) for t, pk, on, *_ in sorted(hits)]
+    out = [(t - lag / FPS, pk, on) for t, pk, on, *_ in sorted(hits)]
+    if near and low and hits:
+        weak = rows[(rows[:, 3] < BB) & (rows[:, 1] >= np.median([r[1] for r in hits]) - LOUD)].copy(); weak[:, 3] = BB
+        ts = np.array([r[0] for r in out])
+        out = sorted(out + [r for r in pick(weak, hand, lag, slack, who, False, source_fps) if np.abs(ts - r[0]).min() > PAIR])
+    return out
 
 
 def ball_windows(rows, hand, who, n):
@@ -232,8 +243,10 @@ if __name__ == "__main__":
     lag = estimate_lag([r[0] for r in pick(rows, hand, lag=0, slack=15, who=who, low=False)], ball_turns(ball[:n], wr, w / h),
                        default=None)
     fallback = lag is None; lag = LAG if fallback else lag
-    out = np.array(pick(rows, hand, lag, who=who, source_fps=source_fps), dtype=np.float64).reshape(-1, 3)
+    near = (pp.parent / "near_only.txt").is_file()
+    out = np.array(pick(rows, hand, lag, who=who, source_fps=source_fps, near=near), dtype=np.float64).reshape(-1, 3)
     # before events.npy: prep re-runs this only when events.npy is stale, so a crash in between must not lose the lag
     write_text(Path(sys.argv[4]).parent / "lag.txt", f"{lag}{' fallback' if fallback else ''}\n")
     np.save(sys.argv[4], out)
-    print(f"{len(rows)} sound candidates -> {len(out)} hits, sound lag {lag} frames{' (fallback)' if fallback else ''}")
+    print(f"{len(rows)} sound candidates -> {len(out)} hits, sound lag {lag} frames{' (fallback)' if fallback else ''}"
+          f"{' (near-only)' if near else ''}")
