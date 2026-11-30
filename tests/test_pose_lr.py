@@ -227,4 +227,37 @@ for case, make, sides, intervals, noise in (
         if changed:
             failures[case, sigma] = f"{changed}/{trials} changed"
 assert not failures, failures
+# Upper-body flicker (METHOD 6): elbows and wrists trade places back and forth >= 3 times within 0.25 s gaps while the
+# legs keep their labels. Stable correct labels on both sides anchor every frame inside; the shoulders, apart and
+# steady, keep theirs.
+arms = ([13, 15, 17, 19, 21], [14, 16, 18, 20, 22])
+def flicker(x, spans=((30, 34), (36, 39), (41, 44))):
+    for start, end in spans: exchange(x, *arms, start, end)
+p, w = body(80); expected, expectedw = p.copy(), w.copy()
+for x in (p, w): flicker(x)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == expected.tobytes() and b.tobytes() == expectedw.tobytes(), "upper-body flicker"
+assert all(x.tobytes() == y.tobytes() for x, y in zip(correct_lr(a, b, 1), (a, b))), "flicker repair is idempotent"
+p, w = body(80); expected = p.copy()
+flicker(p)
+a, b = correct_lr(p, w, 1)
+assert a.tobytes() == expected.tobytes() and b.tobytes() == w.tobytes(), "flicker only in the image"
+
+# Legs that flip inside the run mean a person change or a whole-body jump, not an arm flicker: leave it.
+p, w = body(80)
+for x in (p, w): flicker(x); exchange(x, [25, 27], [26, 28], 37, 38)
+a, b = correct_lr(p, w, 1)
+assert a[26:46].tobytes() == p[26:46].tobytes(), "flicker with a leg flip"
+
+# Anchors that disagree (the arms stay reversed after the run) give no side to unify to.
+p, w = body(80)
+for x in (p, w): flicker(x, ((30, 34), (36, 39), (41, 80)))
+a, b = correct_lr(p, w, 1)
+assert a[26:].tobytes() == p[26:].tobytes(), "flicker without a return"
+
+# The run must start and end inside the clip with anchors on both sides.
+p, w = body(80)
+for x in (p, w): flicker(x, ((2, 6), (8, 11), (13, 16)))
+a, b = correct_lr(p, w, 1)
+assert a[:20].tobytes() == p[:20].tobytes(), "flicker at the clip start"
 print("ok")
