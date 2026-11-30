@@ -7,7 +7,7 @@
 import subprocess,sys,numpy as np,cv2
 from pathlib import Path
 from PIL import Image,ImageDraw,ImageFont
-from common import ROOT, session, work, web, load, PORTRAIT
+from common import session, work, web, load, PORTRAIT
 S=session(); OUT=web(S)/"reel.mp4"; W,H=1080,1350; TOP=230; FPS=30
 FONTS=["/System/Library/Fonts/STHeiti Medium.ttc","/System/Library/Fonts/PingFang.ttc","/System/Library/Fonts/Hiragino Sans GB.ttc",
        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc","/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc","C:/Windows/Fonts/msjh.ttc"]

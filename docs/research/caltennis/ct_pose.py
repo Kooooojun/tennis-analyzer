@@ -28,7 +28,7 @@ def extract(f, ts, i0, n, out):
         decoded += 1
         img = np.frombuffer(buf, np.uint8).reshape(H, W, 3); got = None
         if box is not None:
-            x0, y0, side = box; S = 640 / side
+            x0, y0, side = box; S = 640 / side  # noqa: F841 (kept: raises on side == 0)
             crop = cv2.resize(img[y0:y0 + side, x0:x0 + side], (640, 640))
             rs = run(crop)
             if rs:
