@@ -84,6 +84,42 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(pick(rows[:1], h, who=np.zeros(180, dtype=int), source_fps=24), [])
 
 
+class NearOnlyTests(unittest.TestCase):
+    """near=True (doubles, only the near player kept): a sound below BB still counts when it is as loud as the near player's
+    normal hits and the wrist swung. It may only add hits, never move or drop one."""
+    def scene(self):
+        h = np.zeros(600)
+        for t in (1.0, 1.5, 3.0, 5.0, 7.0): f = round(t * 60); h[f - 6:f + 3] = 8
+        r = np.array([[1.0, -20, 12, 9],    # normal hit
+                      [1.5, -19, 13, 1],    # weak but loud, within PAIR of the normal hit
+                      [3.0, -21, 12, 1],    # weak but loud: the near player's quiet-band hit
+                      [5.0, -35, 12, 1],    # weak and quiet: the far coach, a bounce
+                      [7.0, -21, 12, 9]])   # normal hit
+        return r, h
+
+    def test_default_unchanged(self):
+        r, h = self.scene()
+        self.assertEqual([x[0] for x in pick(r, h, lag=0)], [1.0, 7.0])
+
+    def test_adds_weak_loud_only(self):
+        r, h = self.scene()
+        self.assertEqual([x[0] for x in pick(r, h, lag=0, near=True)], [1.0, 3.0, 7.0])
+
+    def test_never_moves_or_drops_a_normal_hit(self):
+        r, h = self.scene()
+        r[1, 2] = 30  # sharper onset than the normal hit next to it: must still not replace it
+        base, near = pick(r, h, lag=0), pick(r, h, lag=0, near=True)
+        self.assertTrue(set(base) <= set(near), (base, near))
+
+    def test_no_normal_hits_adds_nothing(self):
+        r, h = self.scene()
+        self.assertEqual(pick(r[[1, 2, 3]], h, lag=0, near=True), [])
+
+    def test_first_pass_untouched(self):
+        r, h = self.scene()
+        self.assertEqual(pick(r, h, lag=0, slack=15, low=False, near=True), pick(r, h, lag=0, slack=15, low=False))
+
+
 class SourceGateTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); self.d = Path(tmp.name)
@@ -120,6 +156,16 @@ class SourceGateTests(unittest.TestCase):
                 result = np.load(self.d / "events.npy")
                 if active: self.assertEqual(len(result), 0)
                 else: self.assertTrue(np.array_equal(result, baseline))
+
+    def test_near_only_marker(self):
+        # a weak (bb 1) but loud sound 1 s after the normal hit, wrist swinging at both: kept only with near_only.txt
+        p = pose.copy(); f = np.arange(180)
+        p[:, 16, 0] = .6 + np.interp(f, [0, 58, 60, 118, 120, 179], [0, 0, .08, .08, .16, .16])
+        np.save(self.d / "pose.npy", p); np.save(self.d / "sounds.npy", np.array([rows[0], [2.0, -21., 12., 1.]]))
+        self.assertEqual(self.cli(None, None).returncode, 0); off = np.load(self.d / "events.npy")[:, 0].tolist()
+        (self.d / "near_only.txt").write_text("near\n", encoding="utf-8")
+        r = self.cli(None, None); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(off, [1.]); self.assertEqual(np.load(self.d / "events.npy")[:, 0].tolist(), [1., 2.])
 
     def test_invalid_source_fps(self):
         for fps in ("", "0", "-24", "nan", "inf", "bad"):
