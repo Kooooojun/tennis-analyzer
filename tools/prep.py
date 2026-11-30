@@ -254,6 +254,7 @@ def main(argv):
         if near != marker.is_file():
             if near: write_text(marker, "near\n")
             else: delete(marker)
+            print(f"{n}: 只留近端模式{'開啟' if near else '關閉'}，重算事件", flush=True)
             delete(D / "events.npy")
         if old_silent or stale(D / "events.npy", sounds, ball, *poses):
             py("events.py", sounds, ball, pose, D / "events.npy", out=D / "events.log")

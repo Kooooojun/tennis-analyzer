@@ -185,6 +185,7 @@ def pick(rows, hand, lag=LAG, slack=0, who=None, low=True, source_fps=FPS, near=
     if near and low and hits:
         weak = rows[(rows[:, 3] < BB) & (rows[:, 1] >= np.median([r[1] for r in hits]) - LOUD)].copy(); weak[:, 3] = BB
         ts = np.array([r[0] for r in out])
+        # shortcut: below 50 source fps the recursive pick recalibrates the hand gate on the weak rows alone; only measured at 60 fps
         out = sorted(out + [r for r in pick(weak, hand, lag, slack, who, False, source_fps) if np.abs(ts - r[0]).min() > PAIR])
     return out
 
