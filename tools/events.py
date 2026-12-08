@@ -13,14 +13,15 @@
 # With several tracked people (pose_t1.npy.. next to pose.npy) any tracked person's fast wrist confirms a hit; people the
 # pose model never sees (far doubles players) still cannot confirm theirs. A wrist is not trusted while its person's hip
 # jumps (HIP): the pose model hopping between bodies or body parts makes most false hits at rest.
-# near_only.txt next to pose.npy (prep.py <s> <people> near: doubles where only the near player is analysed) also keeps a sound
+# Near-only mode (automatic in prep.py, or a near_only.txt override) also keeps a sound
 # below BB that is about as loud (pk) as the near player's normal hits, with the wrist swinging. It only adds hits away from
-# normal ones. Forced on, 對牆影片 B/C each gained a false hit, so it stays off unless asked for (docs/research/near-only-mode.md).
+# normal ones. Forced on, 對牆影片 B/C each gained a false hit (docs/research/near-only-mode.md).
 import sys, warnings
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import FPS, size
+from platform_util import read_text
 
 HAND = 6.0     # torso lengths/s; 對牆影片 A hits 6-30 (median 15), sounds with the hand still ~2, wall echoes ~5
 BB = 4.0       # dB; 對牆影片 A hits median 11, ground bounces 2
@@ -40,6 +41,11 @@ LOUD = 2.0     # dB below the median pk of the normal hits, near-only mode; 1-3 
 # Labeled peak offsets p10..p90 were -9.3..6 / -11..6.4 frames. Round out for the 60 fps proxy.
 POSE_HAND, POSE_BEFORE, POSE_AFTER = 6.0, 12, 8
 POSE_LAG = "0 pose"
+
+
+def near_override(marker):
+    """Missing means auto; an existing marker keeps its legacy on meaning unless it says 'off'."""
+    return read_text(marker).strip().casefold() != "off" if marker.is_file() else None
 
 
 def hand_speed(pose, aspect, details=False):
@@ -217,10 +223,14 @@ def merge_windows(intervals):
 
 
 if __name__ == "__main__":
-    from platform_util import read_text, utf8_stdout, write_text
+    from platform_util import utf8_stdout, write_text
     utf8_stdout()
-    if len(sys.argv) != 5: sys.exit("usage: events.py <sounds.npy> <ball.npy> <pose.npy> <events.npy>")
+    if len(sys.argv) < 5 or sys.argv[5:] not in ([], ["--near"]):
+        sys.exit("usage: events.py <sounds.npy> <ball.npy> <pose.npy> <events.npy> [--near]")
     pp = Path(sys.argv[3])
+    override = near_override(pp.parent / "near_only.txt")
+    near = override if override is not None else sys.argv[5:] == ["--near"]
+    near_suffix = " (near-only)" if near else ""
     try: rows = np.load(sys.argv[1]).reshape(-1, 4)
     except FileNotFoundError: rows = np.empty((0, 4))
     source_fps = FPS
@@ -238,16 +248,14 @@ if __name__ == "__main__":
         out = np.array(pose_hits(ball, poses, w / h), dtype=np.float64).reshape(-1, 3)
         write_text(Path(sys.argv[4]).parent / "lag.txt", POSE_LAG + "\n")
         np.save(sys.argv[4], out)
-        sys.exit(print(f"no sound candidates -> {len(out)} hits from pose and ball"))
+        sys.exit(print(f"no sound candidates -> {len(out)} hits from pose and ball{near_suffix}"))
     hand, who = hands(poses, w / h, who=True)
     wr = np.concatenate([np.where((q[:n, [15, 16], 2] > 0.2)[..., None], q[:n, [15, 16], :2], np.nan) for q in poses], axis=1)
     lag = estimate_lag([r[0] for r in pick(rows, hand, lag=0, slack=15, who=who, low=False)], ball_turns(ball[:n], wr, w / h),
                        default=None)
     fallback = lag is None; lag = LAG if fallback else lag
-    near = (pp.parent / "near_only.txt").is_file()
     out = np.array(pick(rows, hand, lag, who=who, source_fps=source_fps, near=near), dtype=np.float64).reshape(-1, 3)
     # before events.npy: prep re-runs this only when events.npy is stale, so a crash in between must not lose the lag
     write_text(Path(sys.argv[4]).parent / "lag.txt", f"{lag}{' fallback' if fallback else ''}\n")
     np.save(sys.argv[4], out)
-    print(f"{len(rows)} sound candidates -> {len(out)} hits, sound lag {lag} frames{' (fallback)' if fallback else ''}"
-          f"{' (near-only)' if near else ''}")
+    print(f"{len(rows)} sound candidates -> {len(out)} hits, sound lag {lag} frames{' (fallback)' if fallback else ''}{near_suffix}")

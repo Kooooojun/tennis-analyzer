@@ -47,6 +47,9 @@ class CacheTests(unittest.TestCase):
                     np.save(d / "ball.npy", np.full((60, 3), np.nan, np.float32))
                 elif script == "events.py":
                     np.save(d / "events.npy", np.empty((0, 3)))
+                    marker = d / "near_only.txt"
+                    near = (marker.is_file() and marker.read_text(encoding="utf-8").strip() != "off") or "--near" in args
+                    kwargs["out"].write_text("synthetic result" + (" (near-only)" if near else "") + "\n", encoding="utf-8")
                     if not np.load(d / "sounds.npy").size:
                         (d / "lag.txt").write_text("0 pose\n", encoding="utf-8")
                 else: self.fail(script)
@@ -97,16 +100,31 @@ class CacheTests(unittest.TestCase):
                 calls.clear()
                 prep.main(["sample", "2"])
                 self.assertEqual(calls, [])
-                # near-only (doubles, keep the near player): switching it on or off redoes events only; a dir without it is untouched
+                # Automatic decisions and overrides only invalidate events when the effective mode changes.
                 marker = d / "near_only.txt"; self.assertFalse(marker.exists())
-                prep.main(["sample", "2", "near"])
-                self.assertEqual(calls, ["events.py"]); self.assertTrue(marker.is_file())
-                calls.clear(); prep.main(["sample", "2", "near"]); self.assertEqual(calls, [])
-                prep.main(["sample", "2"])
-                self.assertEqual(calls, ["events.py"]); self.assertFalse(marker.exists())
-                calls.clear(); prep.main(["sample", "2"]); self.assertEqual(calls, [])
-                with self.assertRaises(SystemExit): prep.main(["sample", "2", "nearby"])
-                self.assertEqual(calls, []); self.assertFalse(marker.exists())
+                np.save(d / "sounds.npy", [[.5, -20, 12, 9]])
+                os.utime(d / "sounds.npy", (old, old))
+                with patch.object(prep, "detect_doubles", return_value=True) as detect:
+                    prep.main(["sample", "2"])
+                    self.assertEqual(calls, ["events.py"]); self.assertFalse(marker.exists())
+                    self.assertIn("(near-only)", (d / "events.log").read_text(encoding="utf-8"))
+                    calls.clear(); prep.main(["sample", "2"]); self.assertEqual(calls, [])
+                    detect.reset_mock()
+                    marker.write_text("off\n", encoding="utf-8")
+                    prep.main(["sample", "2"])
+                    self.assertEqual(calls, ["events.py"]); self.assertNotIn("(near-only)", (d / "events.log").read_text(encoding="utf-8"))
+                    detect.assert_not_called()
+                    calls.clear(); prep.main(["sample", "2", "near"])
+                    self.assertEqual(calls, ["events.py"]); self.assertEqual(marker.read_text(encoding="utf-8"), "near\n")
+                    calls.clear(); prep.main(["sample", "2"]); self.assertEqual(calls, [])
+                    detect.assert_not_called()
+                    with self.assertRaises(SystemExit): prep.main(["sample", "2", "nearby"])
+                    self.assertEqual(calls, [])
+                    # Direct events.py runs can leave a cached result with no prep log.
+                    (d / "events.log").unlink()
+                    marker.write_text("off\n", encoding="utf-8")
+                    prep.main(["sample", "2"])
+                    self.assertEqual(calls, ["events.py"])
 
 
 if __name__ == "__main__": unittest.main()

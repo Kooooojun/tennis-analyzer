@@ -13,6 +13,7 @@ R = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(R / "tools"))  # run with -I: the script's folder is not on sys.path
 from platform_util import h264_args, need_ffmpeg, replace, stale, unlink, utf8_stdout, venv_python, write_text
 from proxy import layout, video_filter, needs_padding
+from doubles import detect_doubles
 
 EXTS = {".mov", ".mp4", ".m4v"}
 MAX_PATH = 240  # Windows MAX_PATH is 260; leave room for temp names
@@ -139,11 +140,12 @@ def main(argv):
         N = 0
     if N < 1: sys.exit(f"people must be a whole number >= 1, got {argv[1]}")
     if argv[2:] not in ([], ["near"]): usage()
-    near = argv[2:] == ["near"]
+    force_near = argv[2:] == ["near"]
     src = R / "videos" / S
     if not src.is_dir(): usage()
     need_ffmpeg()
     from pose_full import METHOD as POSE_METHOD  # here, not at the top: pose_full needs numpy, which only the venv has
+    from events import near_override
     # dotfiles (macOS ._A.mp4 sidecars) skipped like the old zsh glob; sorted by name ignoring case (as that glob did), ties broken by exact name so the order never depends on the OS
     vids = sorted((v for v in src.iterdir() if v.is_file() and v.suffix.lower() in EXTS and not v.name.startswith(".")), key=lambda v: (v.name.casefold(), v.name))
     if not vids: sys.exit(f"no videos in videos/{S}")
@@ -250,14 +252,21 @@ def main(argv):
             with tempfile.TemporaryDirectory(prefix="ball_windows_") as tmp:
                 wp = Path(tmp) / "windows.npy"; np.save(wp, windows)
                 py("ball.py", D / "proxy.mp4", D / "ball.npy", "--windows", wp, out=D / "ball.log")
-        marker = D / "near_only.txt"  # events.py reads it; switching the mode redoes events only
-        if near != marker.is_file():
-            if near: write_text(marker, "near\n")
-            else: delete(marker)
+        marker = D / "near_only.txt"
+        override = near_override(marker)
+        if force_near and override is not True:
+            write_text(marker, "near\n")
+            override = True
+        auto_near = override is None and sounds.is_file() and detect_doubles(D / "proxy.mp4", poses, R / "models" / "pose_heavy.task")
+        near = override if override is not None else auto_near
+        event_log = D / "events.log"
+        logged = event_log.is_file()
+        was_near = logged and event_log.read_text(encoding="utf-8").rstrip().endswith("(near-only)")
+        if near != was_near or (override is not None and not logged):
             print(f"{n}: 只留近端模式{'開啟' if near else '關閉'}，重算事件", flush=True)
             delete(D / "events.npy")
         if old_silent or stale(D / "events.npy", sounds, ball, *poses):
-            py("events.py", sounds, ball, pose, D / "events.npy", out=D / "events.log")
+            py("events.py", sounds, ball, pose, D / "events.npy", *(["--near"] if auto_near else []), out=event_log)
     write_text(W / "videos.json", json.dumps(names) + "\n")
     print(f"ready: {len(names)} videos -> work/{S}")
 
