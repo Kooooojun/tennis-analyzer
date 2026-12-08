@@ -90,11 +90,18 @@ for right, want in (((-1, 0), 0), ((1, 0), 180), ((0, -1), 90), ((0, 1), 90), ((
 # 2: all-NaN window -> None; 3: no horizontal body line (hips stacked vertically) -> None
 assert cam_az(np.full((20, 17, 3), np.nan), CJ, range(0, 10)) is None
 Wv = np.zeros((20, 17, 3)); Wv[:, 2, 1] = Wv[:, 8, 1] = 1; assert cam_az(Wv, CJ, range(0, 10)) is None
-# view gate through measure_clip: front / back -> warn "view"; side -> no warn; 45 deg -> no warn
-for right, warn in (((-1, 0), True), ((1, 0.1), True), ((0, 1), False), ((-1, -1), False)):
-    fr, wd = body(right); m = measure_clip(fr, 90, (540, 540), wd)
+# Rotate the whole bent pose about the vertical axis, then reproject it for 2D measurement.
+_, side = body((0, 1))
+for azimuth, reason in ((0, "view"), (25, "view"), (45, None), (90, None), (135, None), (155, "view"), (180, "view")):
+    a = np.deg2rad(azimuth - 90)
+    yaw = np.array([[np.cos(a), 0, -np.sin(a)], [0, 1, 0], [np.sin(a), 0, np.cos(a)]])
+    world = np.asarray(side[0]) @ yaw
+    image = np.c_[world[:, :2] + 0.5, np.full(17, 0.9)]
+    m = measure_clip([image.tolist()] * 150, 90, (540, 540), [world.tolist()] * 150)
+    observed = (azimuth, m["knee_warn"], m.get("knee_warn_why"))
+    print(observed, flush=True)
     assert m["knee3d"] is not None and m["knee"] is not None, m
-    assert m["knee_warn"] is warn and m["knee_warn_why"] == ("view" if warn else None), (right, m["knee_warn"], m["knee_warn_why"], m["cam_az"])
+    assert observed == (azimuth, reason is not None, reason), observed
 # 5: view wins over gap; 6: no world -> no cam_az, gate falls back to gap only
 fr, wd = body((-1, 0)); m = measure_clip(fr, 90, (540, 540), None); assert m["cam_az"] is None and m["knee_warn"] is None and m["knee_warn_why"] is None
 # 8: a left-hander's shoulder remap does not flip the view

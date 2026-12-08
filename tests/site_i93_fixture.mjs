@@ -45,6 +45,9 @@ export async function fixture(ref=process.env.SITE_REF){
   const url=new URL(req.url,'http://fixture'),file=url.pathname;
   res.setHeader('Cache-Control','no-store');
   if(file.endsWith('.mp4')){
+   if(url.searchParams.has('missingOnce')&&!url.searchParams.has('_retry')){
+    res.writeHead(404);res.end();return;
+   }
    const drip=Number(url.searchParams.get('drip')),body=drip&&!url.searchParams.has('fast')?slowMedia:media;
    const key=file+url.searchParams.get('case');if(drip&&!deadlines.has(key))deadlines.set(key,performance.now()+drip*1000);
    const range=/bytes=(\d+)-(\d*)/.exec(req.headers.range||''),start=range?+range[1]:0,end=range&&range[2]?Math.min(+range[2],body.length-1):body.length-1;
