@@ -127,7 +127,7 @@ class SourceGateTests(unittest.TestCase):
         p = pose.copy(); p[:, 16, 0] = .6 + np.interp(np.arange(180), [0, 58, 60, 179], [0, 0, .08, .08])
         np.save(self.d / "pose.npy", p); np.save(self.d / "ball.npy", np.full((180, 3), np.nan)); np.save(self.d / "sounds.npy", rows[:1])
 
-    def cli(self, fps, method):
+    def cli(self, fps, method, *args):
         for name, value in (("src_fps.txt", fps), ("pose_method.txt", method)):
             p = self.d / name
             if p.exists():
@@ -135,7 +135,9 @@ class SourceGateTests(unittest.TestCase):
                 else: p.unlink()
             if value == "directory": p.mkdir()
             elif value is not None: p.write_text(value, encoding="utf-8")
-        return subprocess.run([sys.executable, "tools/events.py", *[str(self.d / f) for f in ("sounds.npy", "ball.npy", "pose.npy", "events.npy")]], capture_output=True, text=True, encoding="utf-8")
+        files = ("sounds.npy", "ball.npy", "pose.npy", "events.npy")
+        return subprocess.run([sys.executable, "tools/events.py", *[str(self.d / f) for f in files], *args],
+                              capture_output=True, text=True, encoding="utf-8")
 
     def test_pose_method_gate_and_source_fps(self):
         r = self.cli(None, None); self.assertEqual(r.returncode, 0, r.stderr); baseline = np.load(self.d / "events.npy")
@@ -166,6 +168,12 @@ class SourceGateTests(unittest.TestCase):
         (self.d / "near_only.txt").write_text("near\n", encoding="utf-8")
         r = self.cli(None, None); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(off, [1.]); self.assertEqual(np.load(self.d / "events.npy")[:, 0].tolist(), [1., 2.])
+        (self.d / "near_only.txt").write_text("off\n", encoding="utf-8")
+        r = self.cli(None, None, "--near"); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(np.load(self.d / "events.npy")[:, 0].tolist(), off)
+        (self.d / "near_only.txt").unlink()
+        r = self.cli(None, None, "--near"); self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(np.load(self.d / "events.npy")[:, 0].tolist(), [1., 2.])
 
     def test_invalid_source_fps(self):
         for fps in ("", "0", "-24", "nan", "inf", "bad"):
