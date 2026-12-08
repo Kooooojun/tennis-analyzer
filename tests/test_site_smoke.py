@@ -1,4 +1,5 @@
-# Playwright E2E runs locally only; the three-OS CI runs the synthetic build smoke without SITE_E2E_URL.
+# Playwright E2E runs locally only; the three-OS CI runs the synthetic build smoke.
+# PLAYWRIGHT_MODULE alone enables the synthetic player request check (WebKit and ffmpeg).
 # Local E2E requires Node, playwright-core with Chromium/WebKit installed, and private session fixtures.
 # Start: python tests/site_cache_server.py --root "$SITE_FIXTURE_ROOT" --log "$SITE_SERVER_LOG"
 # Run: SITE_E2E_URL="$SITE_URL" PLAYWRIGHT_MODULE="$PW_MODULE" python tests/test_site_smoke.py
@@ -73,6 +74,9 @@ for bad in ("", "{not json", "\xff"):
     m = built_ver(); assert (m["videos"], m["recorded"]) == (4, 1), (bad, m)  # v1, v2, v3 and the leftover "old"
 shutil.rmtree(T.parent)
 print("ok")
+
+if os.environ.get("PLAYWRIGHT_MODULE") and not os.environ.get("SITE_REF"):
+    subprocess.run(["node", str(R / "tests" / "site_player_requests.mjs")], check=True, timeout=29)
 
 # Optional real-clip E2E: set SITE_E2E_URL and PLAYWRIGHT_MODULE; the normal build smoke stays dependency-free.
 if os.environ.get("SITE_E2E_URL"):
