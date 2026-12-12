@@ -1,6 +1,7 @@
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
-from platform_util import read_text, utf8_stdout, write_text
+from tempfile import NamedTemporaryFile
+from platform_util import read_text, replace, unlink, utf8_stdout, write_changed
 
 utf8_stdout()
 
@@ -79,8 +80,32 @@ def load(p, default=None):
 
 
 def save(p, obj, compact=False):
-    write_text(p, json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if compact
-               else json.dumps(obj, ensure_ascii=False, indent=1))
+    write_changed(p, json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if compact
+                  else json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def file_sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def read_cache(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_cache(path, data):
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as f:
+        tmp = f.name
+    try:
+        save(tmp, data, compact=True)
+        replace(tmp, path)
+    finally:
+        unlink(tmp)
 
 
 def load_profiles():

@@ -571,30 +571,159 @@ body:not(.ready)>main{display:none} body.ready>.loading{display:none} .loading{p
   </section>
 </main>
 
-<script>window.LOAD_FAIL=[]; for(const f of ["manifest","trend"]) document.write(`<script src="sessions/${f}.js?v=${Date.now()}" onerror="LOAD_FAIL.push('${f==="manifest"?"場次清單":"分數走勢"}')"><\/script>`);</script>  <!-- small, rebuilt together: always fresh -->
-<script>for(const id of window.SESSION_IDS||[]) { const e=encodeURIComponent(id); document.write(`<script src="sessions/${e}/data.js?v=${(window.SESSION_VER||{})[id]||Date.now()}" data-id="${e}" onerror="LOAD_FAIL.push(decodeURIComponent(this.dataset.id))"><\/script>`); }</script>  <!-- content hash: the browser keeps data.js until it is rebuilt -->
+<script>window.LOAD_FAIL=[]; document.write(`<script src="sessions/manifest.js?v=${Date.now()}" onerror="LOAD_FAIL.push('場次清單')"><\/script>`);</script>  <!-- the small manifest is always fresh -->
 <script>
-document.body.classList.add("ready");  // data.js scripts above have run; before route() so canvases get their real size
+document.body.classList.add("ready");
 const FPS = 60, NAMES = {FH:"正拍", BH:"反拍", SV:"發球", OH:"高壓"};
-// one entry per practice session (built by tools/build_site.py); strokes carry their day so compare can mix sessions
-const isoDate = d => { const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d.date||""); return m&&new Date(Date.UTC(+m[1],m[2]-1,+m[3])).toISOString().slice(0,10)===d.date ? d.date : null; };  // a real calendar date; build_site falls back to the slug when notes.json has no date
-const YEARS = new Set((window.SESSIONS||[]).map(isoDate).filter(Boolean).map(x=>x.slice(0,4))), THIS_YEAR = String(new Date().getFullYear());
-const mdOf = iso => (YEARS.size>1||!YEARS.has(THIS_YEAR) ? [iso.slice(0,4)] : []).concat(iso.slice(5).split("-")).map(Number).join("/");  // string slicing, never Date: no timezone shift; the year only when sessions span years or are not this year
-const sameDay = d => (window.SESSIONS||[]).filter(x=>isoDate(x)===isoDate(d)).length>1;  // two sessions on one day: M/D alone can't tell them apart
-const dateLabel = d => !(isoDate(d)&&(d.label===d.id||d.label===d.id.slice(5).replace("-","/"))) ? d.label :  /* build_site's own labels: the slug, or MM/DD of a date-named folder */ isoDate(d)===d.id||!sameDay(d) ? mdOf(isoDate(d)) : `${mdOf(isoDate(d))} ${d.id}`;
-const DAYS = Object.fromEntries((window.SESSIONS||[]).map(d=>[d.id,{...d,players:d.players||["me"],data:d.strokes,
-  label:dateLabel(d), slug:d.label===d.id&&isoDate(d)&&isoDate(d)!==d.id&&!sameDay(d)?d.id:""}]));  // a slug-only label gives way to the date; the slug stays as small print
-for(const [k,d] of Object.entries(DAYS)) d.data.forEach(s=>{ s.day=k; if(s.knee3d!=null){ s.knee2d=s.knee; s.knee=s.knee3d; } });  // knee = 3D when the session has world data (else the old 2D value)
-const DAY_KEYS = [...(window.SESSIONS||[])].sort((a,b)=>!isoDate(a)-!isoDate(b)||(isoDate(a)||"").localeCompare(isoDate(b)||"")||(isoDate(a)?a.id.localeCompare(b.id):0)).map(d=>d.id);  // dated by date then id; undated after them in manifest order, so the newest is still last  // an array: object keys put all-digit names first
-if(LOAD_FAIL.length){
-  const p=document.createElement("p"), retry=document.createElement("button"); p.setAttribute("role","alert"); p.style.padding="24px";
-  p.textContent=`載入失敗（沒載到：${LOAD_FAIL.join("、")}） `; retry.type="button"; retry.textContent="重試"; retry.onclick=()=>location.reload(); p.append(retry);
-  document.querySelector("#home").before(p); if(!DAY_KEYS.length){ document.querySelector("main").hidden=true; throw new Error("load failed"); }
-}  // a dropped connection is not "no sessions"
-if(!DAY_KEYS.length){ document.querySelector("main").innerHTML='<p style="padding:24px">還沒有分析好的練習。在這個資料夾開 Claude Code，說「幫我分析 videos/ 裡的新練習」。</p>'; throw new Error("no sessions"); }
-// 沒帶 hash 打開＝最近一場：日期最新；同日取拍數多的（一樣多取排序較後者）；都沒有日期＝清單最後一場
-const LATEST = (()=>{ const dated=DAY_KEYS.filter(k=>isoDate(DAYS[k])); if(!dated.length) return DAY_KEYS.at(-1); const top=isoDate(DAYS[dated.at(-1)]); return dated.filter(k=>isoDate(DAYS[k])===top).reduce((a,k)=>DAYS[k].data.length>=DAYS[a].data.length?k:a); })();
-let DAY = LATEST, ALL = DAYS[DAY].data;
+const isoDate = d => { const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d.date||""); return m&&new Date(Date.UTC(+m[1],m[2]-1,+m[3])).toISOString().slice(0,10)===d.date ? d.date : null; };
+const IDS=Array.isArray(window.SESSION_IDS)?window.SESSION_IDS:[], rawIndex=window.SESSION_INDEX;
+const INDEX=Array.isArray(rawIndex)&&rawIndex.length===IDS.length&&new Set(IDS).size===IDS.length&&rawIndex.every((d,i)=>
+  d&&typeof d.id==="string"&&d.id===IDS[i]&&Object.hasOwn(d,"date")&&(d.date===null||typeof d.date==="string")&&Number.isInteger(d.n)&&d.n>=0)?rawIndex:null;
+if(rawIndex!==undefined&&!INDEX) LOAD_FAIL.push("場次索引異常（已改用完整資料）");
+const ENTRIES=INDEX||IDS.map(id=>({id}));
+const DAYS=Object.fromEntries(ENTRIES.map(d=>[d.id,{...d,data:[],players:[]}])), DAY_KEYS=ENTRIES.map(d=>d.id);
+const YEARS=new Set(), THIS_YEAR=String(new Date().getFullYear()), DATE_COUNTS=new Map();
+const mdOf = iso => (YEARS.size>1||!YEARS.has(THIS_YEAR) ? [iso.slice(0,4)] : []).concat(iso.slice(5).split("-")).map(Number).join("/");
+const sameDay = d => DATE_COUNTS.get(isoDate(d))>1;
+const dateLabel = d => !(isoDate(d)&&(d.label===d.id||d.label===d.id.slice(5).replace("-","/"))) ? d.label : isoDate(d)===d.id||!sameDay(d) ? mdOf(isoDate(d)) : `${mdOf(isoDate(d))} ${d.id}`;
+let LATEST, DAY, ALL=[];
+function indexDays(loadedOnly=false){
+  YEARS.clear(); DATE_COUNTS.clear();
+  for(const k of DAY_KEYS){ const date=isoDate(DAYS[k]); if(date){ YEARS.add(date.slice(0,4)); DATE_COUNTS.set(date,(DATE_COUNTS.get(date)||0)+1); } }
+  DAY_KEYS.sort((a,b)=>!isoDate(DAYS[a])-!isoDate(DAYS[b])||(isoDate(DAYS[a])||"").localeCompare(isoDate(DAYS[b])||"")||(isoDate(DAYS[a])?a.localeCompare(b):0));
+  const keys=loadedOnly?DAY_KEYS.filter(k=>SESSION_LOADED.has(k)):DAY_KEYS;
+  const dated=keys.filter(k=>isoDate(DAYS[k])), top=isoDate(DAYS[dated.at(-1)]||{});
+  LATEST=dated.length?dated.filter(k=>isoDate(DAYS[k])===top).reduce((a,k)=>(DAYS[k].n??DAYS[k].data.length)>=(DAYS[a].n??DAYS[a].data.length)?k:a):keys.at(-1);
+}
+indexDays();
+const SESSION_WAIT=new Map(), SESSION_LOADED=new Set(), SESSION_FAILED=new Set();
+let sessionSource, sessionOffset=0;
+function sessionStatus(text){
+  let p=document.getElementById("sessionStatus"); if(!text){ p?.remove(); return; }
+  if(!p){ p=document.createElement("p"); p.id="sessionStatus"; p.setAttribute("role","status"); p.style.padding="24px"; document.querySelector("#home").before(p); } p.textContent=text;
+}
+function sessionError(ids,retry,id="sessionError"){
+  let p=document.getElementById(id); if(!p){ p=document.createElement("p"); p.id=id; p.setAttribute("role","alert"); p.style.padding="24px"; document.querySelector("#home").before(p); }
+  p.textContent=`載入失敗（沒載到：${ids}） `; const b=document.createElement("button"); b.type="button"; b.textContent="重試"; b.onclick=()=>{p.remove();retry();}; p.append(b);
+}
+function sessionFailures(){
+  let p=document.getElementById("sessionFailures");
+  if(!SESSION_FAILED.size){ p?.remove(); return; }
+  if(!p){ p=document.createElement("p"); p.id="sessionFailures"; p.setAttribute("role","alert"); p.style.padding="24px"; document.querySelector("#home").before(p); }
+  p.textContent=`場次資料不完整（已載入 ${SESSION_LOADED.size} / ${DAY_KEYS.length} 場）。載入失敗：`;
+  for(const id of SESSION_FAILED){
+    const row=document.createElement("span"), b=document.createElement("button"); row.textContent=id+" "; b.type="button"; b.textContent="重試";
+    b.onclick=async()=>{
+      b.disabled=true;
+      try{ await needSession(id); refreshSessionDates(); await route(); if(!$("home").hidden||S&&(isOpen("secDays")||isOpen("secScores")||isOpen("secCompare"))) await globalViews(); }
+      catch{} finally{ sessionFailures(); }
+    };
+    row.append(b); p.append(row);
+  }
+}
+function validCardScore(g){
+  return g&&(g.total==null||Number.isFinite(g.total))&&(g.form_n==null||Number.isInteger(g.form_n))&&
+    (g.form_metrics==null||Array.isArray(g.form_metrics)&&g.form_metrics.every(x=>typeof x==="string"))&&
+    (g.uncertainty?.total?.ci==null||Array.isArray(g.uncertainty.total.ci)&&g.uncertainty.total.ci.length===2&&g.uncertainty.total.ci.every(Number.isFinite));
+}
+function validSession(d){
+  return d&&typeof d.id==="string"&&typeof d.label==="string"&&Array.isArray(d.strokes)&&d.strokes.length>0&&
+    ["findings","presets"].every(k=>d[k]==null||Array.isArray(d[k]))&&(d.scores==null||Array.isArray(d.scores.groups)&&d.scores.groups.every(validCardScore)&&(d.scores.checks==null||Array.isArray(d.scores.checks)))&&
+    (d.players==null||Array.isArray(d.players)&&d.players.length>0&&d.players.every(p=>typeof p==="string"))&&
+    d.strokes.every((s,i)=>s&&s.id===i&&typeof s.src==="string"&&typeof s.kind==="string"&&Number.isFinite(s.contact)&&
+      (s.n==null?Array.isArray(s.frames)&&s.frames.length>0:Number.isInteger(s.n)&&s.n>0)&&(s.size==null||Array.isArray(s.size)&&s.size.length===2&&s.size.every(x=>Number.isFinite(x)&&x>0)));
+}
+function loadScript(src){
+  return new Promise((resolve,reject)=>{
+    const el=document.createElement("script"); let timer, settled=false;
+    const done=ok=>{ if(settled) return; settled=true; clearTimeout(timer); el.onload=el.onerror=null; el.remove(); ok?resolve():reject(new Error(src)); };
+    el.onload=()=>done(true); el.onerror=()=>done(false); timer=setTimeout(()=>done(false),15000);
+    el.src=src; document.head.append(el);
+  });
+}
+function needSession(id){
+  if(SESSION_LOADED.has(id)) return Promise.resolve();
+  if(SESSION_WAIT.has(id)) return SESSION_WAIT.get(id);
+  const src=`sessions/${encodeURIComponent(id)}/data.js?v=${(window.SESSION_VER||{})[id]||Date.now()}`+(SESSION_FAILED.has(id)?`&_retry=${Date.now()}`:"");
+  const promise=loadScript(src).then(()=>{
+    const source=window.SESSIONS;
+    if(!Array.isArray(source)){ window.SESSIONS=sessionSource||[]; throw new Error(id); }
+    if(source!==sessionSource){ sessionSource=source; sessionOffset=0; }
+    const added=source.slice(sessionOffset); sessionOffset=source.length;
+    for(const d of added){
+      if(!validSession(d)||INDEX&&d.id!==id||SESSION_LOADED.has(d.id)) continue;
+      if(!Object.hasOwn(DAYS,d.id)){ if(INDEX) continue; DAYS[d.id]={id:d.id}; DAY_KEYS.push(d.id); }
+      const data=d.strokes; for(const s of data){ s.day=d.id; if(s.knee3d!=null){ s.knee2d=s.knee; s.knee=s.knee3d; } }
+      DAYS[d.id]={...d,_originalLabel:d.label,data,players:d.players||["me"],label:dateLabel(d),slug:d.label===d.id&&isoDate(d)&&isoDate(d)!==d.id&&!sameDay(d)?d.id:""}; SESSION_LOADED.add(d.id); SESSION_FAILED.delete(d.id); compareBuilt=false;
+    }
+    if(!SESSION_LOADED.has(id)) throw new Error(id);
+  }).catch(()=>{ SESSION_FAILED.add(id); throw new Error(id); }).finally(()=>SESSION_WAIT.delete(id));
+  SESSION_WAIT.set(id,promise); return promise;
+}
+let TREND_WAIT, trendFailed=false;
+function needTrend(retry=false){
+  if(TREND_WAIT) return TREND_WAIT;
+  if(Array.isArray(window.TREND)||trendFailed&&!retry) return Promise.resolve();
+  TREND_WAIT=loadScript(`sessions/trend.js?v=${Date.now()}`).then(()=>{
+    if(!Array.isArray(window.TREND)||!window.TREND.every(t=>t&&Array.isArray(t.history)&&Array.isArray(t.flags))) throw new Error("trend");
+    trendFailed=false; const i=LOAD_FAIL.indexOf("分數走勢"); if(i>=0) LOAD_FAIL.splice(i,1); document.getElementById("trendError")?.remove();
+  }).catch(()=>{
+    window.TREND=undefined; trendFailed=true; if(!LOAD_FAIL.includes("分數走勢")) LOAD_FAIL.push("分數走勢");
+    sessionError("分數走勢",async()=>{ await needTrend(true); globalViews(); },"trendError");
+  }).finally(()=>{TREND_WAIT=null;}); return TREND_WAIT;
+}
+function refreshSessionDates(){
+  if(INDEX) return;
+  indexDays(true);
+  for(const k of DAY_KEYS.filter(k=>SESSION_LOADED.has(k))){ const d=DAYS[k], original={...d,label:d._originalLabel}; d.label=dateLabel(original); d.slug=original.label===d.id&&isoDate(d)&&isoDate(d)!==d.id&&!sameDay(d)?d.id:""; }
+}
+let CATALOG_WAIT, catalogDays, catalogFailed=false;
+function validCard(d,i){
+  return d&&d.id===INDEX[i].id&&d.ver===(window.SESSION_VER||{})[d.id]&&typeof d.label==="string"&&typeof d.camera==="string"&&
+    Array.isArray(d.players)&&new Set(d.players).size===d.players.length&&d.players.every(p=>typeof p==="string")&&
+    d.counts&&typeof d.counts==="object"&&Object.keys(d.counts).length===d.players.length&&d.players.every(p=>Object.hasOwn(d.counts,p)&&Number.isInteger(d.counts[p])&&d.counts[p]>0)&&
+    Object.values(d.counts).reduce((n,v)=>n+v,0)===INDEX[i].n&&Array.isArray(d.scores?.groups)&&d.scores.groups.every(g=>validCardScore(g)&&d.players.includes(g.player)&&typeof g.kind==="string"&&Number.isInteger(g.n)&&g.n>=0);
+}
+function needCatalog(retry=false){
+  if(!INDEX||!window.SESSION_CATALOG_VER) return needAllSessions();
+  if(CATALOG_WAIT) return CATALOG_WAIT.then(()=>catalogDays?undefined:needAllSessions());
+  if(catalogDays) return Promise.resolve();
+  if(catalogFailed&&!retry) return needAllSessions();
+  CATALOG_WAIT=(async()=>{
+    try{
+      sessionStatus("場次目錄載入中…"); window.SESSION_CATALOG=undefined;
+      await loadScript(`sessions/catalog.js?v=${encodeURIComponent(window.SESSION_CATALOG_VER)}`+(retry?`&_retry=${Date.now()}`:""));
+      const c=window.SESSION_CATALOG;
+      if(!c||c.version!==window.SESSION_CATALOG_VER||typeof c.json!=="string") throw new Error("catalog");
+      const hash=[...new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(c.json)))].map(x=>x.toString(16).padStart(2,"0")).join("");
+      if(hash!==c.version) throw new Error("catalog");
+      const rows=JSON.parse(c.json);
+      if(!Array.isArray(rows)||rows.length!==INDEX.length||!rows.every(validCard)) throw new Error("catalog");
+      catalogDays=Object.fromEntries(rows.map((d,i)=>{ const raw={...d,date:INDEX[i].date}; return [d.id,{...raw,label:dateLabel(raw),slug:raw.label===d.id&&isoDate(raw)&&isoDate(raw)!==d.id&&!sameDay(raw)?d.id:""}]; }));
+      catalogFailed=false; document.getElementById("catalogError")?.remove();
+    }catch{
+      catalogDays=null; catalogFailed=true;
+      sessionError("場次目錄（改用已驗證的場次資料）",async()=>{await needCatalog(true);globalViews();},"catalogError");
+    }finally{ window.SESSION_CATALOG=undefined; if(!ALL_WAIT) sessionStatus(""); }
+  })().finally(()=>{CATALOG_WAIT=null;}); return CATALOG_WAIT.then(()=>catalogDays?undefined:needAllSessions());
+}
+const listDays=()=>Object.values(DAYS).map(d=>SESSION_LOADED.has(d.id)||SESSION_FAILED.has(d.id)?d:catalogDays?.[d.id]||d);
+const playerCount=(d,p)=>d.counts?(Object.hasOwn(d.counts,p)?d.counts[p]:0):d.data.filter(s=>who(s)===p).length;
+let ALL_WAIT;
+function needAllSessions(){
+  if(ALL_WAIT) return ALL_WAIT;
+  ALL_WAIT=(async()=>{
+    const missing=DAY_KEYS.filter(k=>!SESSION_LOADED.has(k)&&!SESSION_FAILED.has(k));
+    for(let i=0;i<missing.length;i+=4){
+      sessionStatus(`場次載入中… ${SESSION_LOADED.size} / ${DAY_KEYS.length}`);
+      await Promise.allSettled(missing.slice(i,i+4).map(needSession));
+    }
+    refreshSessionDates();
+  })().finally(()=>{ALL_WAIT=null; sessionStatus(""); sessionFailures();}); return ALL_WAIT;
+}
+for(const [key,label] of [["SESSION_IDS","場次清單"]]) if(!Array.isArray(window[key])&&!LOAD_FAIL.includes(label)) LOAD_FAIL.push(label);
+if(LOAD_FAIL.length) sessionError(LOAD_FAIL.join("、"),()=>location.reload(),"initialLoadError");
+if(!DAY_KEYS.length){ if(LOAD_FAIL.length) document.querySelector("main").hidden=true; else document.querySelector("main").innerHTML='<p style="padding:24px">還沒有分析好的練習。在這個資料夾開 Claude Code，說「幫我分析 videos/ 裡的新練習」。</p>'; throw new Error(LOAD_FAIL.length?"load failed":"no sessions"); }
 const who = s => s.player||"me";  // "player": null or missing = the single-player "me", same as score.py
 const PN = p => p==="me" ? "我" : p;
 const ITEM = {total:"總分", uncapped:"未壓前總分", form:"技術", consistency:"一致性", knee:"膝蓋", knee3d:"膝蓋", contact_h:"擊球時手腕高度（2D）", contact_fwd:"擊球前後", prep:"準備時間", open_min:"轉肩", elbow:"手肘", finish:"收拍", reach:"擊球伸展", tilt:"肩膀傾斜（3D估）", lean:"軀幹前傾", stance:"站姿寬度", wrist_speed:"手速", turn:"轉肩幅度", leg_load:"重心降低", power:"力量"};
@@ -935,7 +1064,7 @@ function ovFit(){  // 「看全文」只在真的有收起來的東西時出現�
 function flagList(flags,g){
   return flags.length?`<ul class="flags">`+flags.map(f=>{const note=f.item==="total"?formNote(g):"";return `<li class="${f.flag==="在誤差內"?"":f.diff>0?"up":"down"}"><span class="${note?"single-metric":""}">${esc(f.flag)}：${ITEM[f.item]||esc(f.item)} ${f.base} → ${f.now}</span>${note?`<span class="metric-note">${esc(note)}</span>`:""}</li>`;}).join("")+`</ul>`:"";
 }
-function drawTrend(){  // one table per player: a column is that player's own strokes in one session, and only sessions they appear in
+function drawTrend(){ if(SESSION_LOADED.size+SESSION_FAILED.size<DAY_KEYS.length){ globalViews(); return; } // one table per player: a column is that player's own strokes in one session, and only sessions they appear in
   const r=x=>x==null?"–":Math.round(x), dg=x=>x==null?"–":Math.round(x)+"°", dk=kTxt;
   const ps=[...new Set(ALL.map(who))].sort((a,b)=>ALL.filter(s=>who(s)===b).length-ALL.filter(s=>who(s)===a).length);  // most strokes first (stable on ties)
   const shown=pfilter==="ALL"?ps:ps.filter(p=>p===pfilter);
@@ -1506,6 +1635,7 @@ function drawChart(f){
   g.strokeStyle=css("--ink"); g.lineWidth=1.5; g.beginPath(); g.moveTo(x(f),pad.t); g.lineTo(x(f),H-pad.b); g.stroke();
 }
 function render(f){
+  if(!S) return;
   const arm=armCheck(S);  // Pose arrival can reveal the missing-data reason (docs/scoring.md §9).
   $("mElbow").textContent=arm?arm[0]:"–"; $("mElbow").style.color=arm?"var(--muted)":""; $("cElbow").textContent=arm?arm[1]:"正手與雙手反拍不評手肘；手肘角度太不準，不顯示數字";
   cur=f; paint(cv,v,S,f,R3D.on?{...OPT,mono:true,demo:R3D.demo&&demoPlan(S)?f=>demo2(S,f):null}:OPT); drawChart(f); seek.value=f; $("badge").textContent=v._blocked&&!v.readyState?TAP:relLabel(f);
@@ -1755,13 +1885,13 @@ const vA=$("vA"), vB=$("vB"), cvA=$("cvA"), cvB=$("cvB"), cmpSeek=$("cmpSeek");
 let A=null, B=null, cmpCur=0, cmpRate=0.25, cmpRequest=null;
 // a/b are [day, stroke number]; presets with two different days compare across sessions
 // from notes.json: a/b are a stroke number in that session, or [session, number] to compare across sessions
-const PRESETS=Object.values(DAYS).flatMap(d=>(d.presets||[]).map(p=>{ const a=Array.isArray(p.a)?p.a:[d.id,p.a], b=Array.isArray(p.b)?p.b:[d.id,p.b]; return {day:a[0]===b[0]&&a[0]===d.id?d.id:"*",a,b,label:p.label}; })).filter(p=>p.a[0] in DAYS&&p.b[0] in DAYS);
+const presets=()=>Object.values(DAYS).flatMap(d=>(d.presets||[]).map(p=>{ const a=Array.isArray(p.a)?p.a:[d.id,p.a], b=Array.isArray(p.b)?p.b:[d.id,p.b]; return {day:a[0]===b[0]&&a[0]===d.id?d.id:"*",a,b,label:p.label}; })).filter(p=>SESSION_LOADED.has(p.a[0])&&SESSION_LOADED.has(p.b[0]));
 const sKey=s=>s.day+":"+s.id, fromKey=k=>{ const [d,i]=k.split(":"); return DAYS[d].data[+i]; };
-function fillSelect(sel){ sel.innerHTML=DAY_KEYS.map(k=>[k,DAYS[k]]).map(([k,d])=>`<optgroup label="${esc(d.label)}">`+d.data.map(s=>`<option value="${esc(sKey(s))}">${esc(d.label)} ${esc(strokeLabel(s))}${drillName(s)?" · "+drillName(s):""}</option>`).join("")+"</optgroup>").join(""); }
+function fillSelect(sel){ sel.innerHTML=DAY_KEYS.filter(k=>SESSION_LOADED.has(k)).map(k=>[k,DAYS[k]]).map(([k,d])=>`<optgroup label="${esc(d.label)}">`+d.data.map(s=>`<option value="${esc(sKey(s))}">${esc(d.label)} ${esc(strokeLabel(s))}${drillName(s)?" · "+drillName(s):""}</option>`).join("")+"</optgroup>").join(""); }
 function capFor(s){ const r=Math.round; return `<b>${esc(DAYS[s.day].label)} ${esc(strokeLabel(s))}${drillName(s)?" · "+drillName(s):""}</b><span class="nums">${s.knee_warn_why==="contact"?esc(kneeWarn(s)):`膝 ${s.knee==null?"–":KNAME[kSrcOf(s)]+" "+r(s.knee)+"°"}${s.knee_warn?"⚠不準":""}`} · 轉肩 ${s.open_min==null?"–":r(s.open_min)+"%"} · 擊球時手腕高度（2D） ${s.contact_h==null?"–":r(hPct(s))}</span>`; }
 function drawPresets(){
   $("presets").innerHTML="";
-  for(const p of PRESETS.filter(p=>p.day===DAY||p.day==="*")){ const b=document.createElement("button"); b.textContent=p.label; b._p=p; b.onclick=()=>cmpLoad(dayNo(...p.a),dayNo(...p.b)); $("presets").append(b); }
+  for(const p of presets().filter(p=>p.day===DAY||p.day==="*")){ const b=document.createElement("button"); b.textContent=p.label; b._p=p; b.onclick=()=>cmpLoad(dayNo(...p.a),dayNo(...p.b)); $("presets").append(b); }
 }
 function cmpLoad(a,b){
   resetClip(vA,clipSrc(a)); resetClip(vB,clipSrc(b));
@@ -1824,14 +1954,14 @@ $("cmpPlay").onclick=()=>{ const dead=[vA,vB].filter(x=>x.parentElement.querySel
 $("cmpPrev").onclick=()=>cmpGoto(cmpCur-1); $("cmpNext").onclick=()=>cmpGoto(cmpCur+1); $("cmpContact").onclick=()=>cmpGoto(A.contact);
 cmpSeek.oninput=()=>cmpGoto(+cmpSeek.value);
 speedButtons($("cmpSpeeds"),()=>cmpRate,s=>{cmpRate=s;vA.playbackRate=vB.playbackRate=s;});
-fillSelect($("selA")); fillSelect($("selB"));
+
 $("selA").onchange=()=>cmpLoad(fromKey($("selA").value),B); $("selB").onchange=()=>cmpLoad(A,fromKey($("selB").value));
 $("useCurA").onclick=()=>{ if(S) cmpLoad(S,B); }; $("useCurB").onclick=()=>{ if(S) cmpLoad(A,S); };
 for(const c of [cvA,cvB]) c.addEventListener("click",()=>$("cmpPlay").click());
 
-addEventListener("resize",()=>{ if(!$("lead").hidden) ovFit(); if(S) render(cur); cmpRender(cmpCur); if(isOpen("secCharts")&&$("home").hidden) drawCharts(); });
+addEventListener("resize",()=>{ if(!$("lead").hidden) ovFit(); if(S) render(cur); cmpRender(cmpCur); if(S&&isOpen("secCharts")&&$("home").hidden) drawCharts(); });
 addEventListener("keydown",e=>{
-  if(e.target.tagName==="INPUT"||e.target.tagName==="SELECT"||!$("home").hidden||e.key===" "&&e.target.closest?.(".sec-btn,.lead,#oneLine,#players,#secDaysBody")) return;  // 一頁：空白鍵在展開鈕和主軸卡的按鈕上照常按下它
+  if(routePending||!S||document.querySelector("main").hidden||e.target.tagName==="INPUT"||e.target.tagName==="SELECT"||!$("home").hidden||e.key===" "&&e.target.closest?.(".sec-btn,.lead,#oneLine,#players,#secDaysBody")) return;  // 一頁：空白鍵在展開鈕和主軸卡的按鈕上照常按下它
   const pr=document.querySelector(".player").getBoundingClientRect();
   if(e.key!=="n"&&e.key!=="N"&&!(pr.bottom>0&&pr.top<innerHeight)) return;  // 播放器完全捲出畫面：空白與方向鍵交給瀏覽器捲頁面（有一部分在畫面內才算看得到）；N 照舊
   const st=e.shiftKey?10:1;
@@ -1856,27 +1986,27 @@ function drawNotes(){
     const del=document.createElement("button"); del.textContent="✕"; del.setAttribute("aria-label","刪除筆記"); del.onclick=()=>{list.splice(i,1);notes[nk]=list;saveNotes();drawNotes();};
     li.append(go,sp,del); ul.append(li); });
 }
-function addNote(){ const t=$("noteIn").value.trim(); if(!t) return; (notes[noteKey(S)]=notes[noteKey(S)]||[]).push({f:cur,t}); $("noteIn").value=""; saveNotes(); drawNotes(); $("noteIn").blur(); }
+function addNote(){ if(!S||routePending||document.querySelector("main").hidden) return; const t=$("noteIn").value.trim(); if(!t) return; (notes[noteKey(S)]=notes[noteKey(S)]||[]).push({f:cur,t}); $("noteIn").value=""; saveNotes(); drawNotes(); $("noteIn").blur(); }
 $("noteAdd").onclick=addNote; $("noteIn").addEventListener("keydown",e=>{ if(e.key==="Enter") addNote(); });
 
 function setDay(k){
   DAY=k; ALL=DAYS[k].data; filter="ALL"; strokesAll=false; if(!DAYS[k].players.includes(pfilter)) pfilter="ALL"; MED=dayStats(mine());
   document.querySelectorAll(".strip").forEach(e=>e.replaceChildren());  // the last session's dots would point at strokes this one lacks
-  drawDays();
-  drawSummary(); drawChecks(); drawTabs(); drawList(); drawPresets();
+  $("otherDays").replaceChildren();
+  drawSummary(); drawChecks(); drawTabs(); drawList();
   load(typicalFH().id,false);
-  const p=PRESETS.find(p=>p.day===k);
+  const p=presets().find(p=>p.day===k);
   if(p) cmpLoad(dayNo(...p.a),dayNo(...p.b));
   else { const fh=ALL.filter(s=>s.kind==="FH"&&s.knee!=null).sort((x,y)=>x.knee-y.knee); cmpLoad(fh[0]||ALL[0], typicalFH()); }
 }
 // 「其他場次」：首頁的場次列表（同一個 whoCards），目前這場標 aria-current。點別場＝換場並帶球員；點目前這場＝就地切球員（同一個 hash 不會再觸發 hashchange）
-let TOP_AFTER=false;
+let TOP_AFTER=false, playerTarget=null;
 const drawDays=()=>{ $("otherDays").innerHTML=whoCards(false); };
 $("otherDays").addEventListener("click",e=>{
   const a=e.target.closest("a[data-day]"); if(!a||e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey) return;
   e.preventDefault();
   if(a.dataset.day===DAY){ [...$("players").children].find(b=>b.dataset.p===a.dataset.p)?.click(); scrollTo({top:0}); }  // 單人場沒有球員鈕：只回到頂端，不是死連結
-  else { pfilter=a.dataset.p; setOpen($("secDays"),false); TOP_AFTER=true; go(a.dataset.day); }  // 換場：收起展開區；route() 換完場再回到頁面頂端（影片在那裡）。換場時 load()／revealCur 會自己捲動，所以不能在這裡先捲
+  else { playerTarget={day:a.dataset.day,player:a.dataset.p}; setOpen($("secDays"),false); TOP_AFTER=true; go(a.dataset.day); }  // 換場：收起展開區；route() 換完場再回到頁面頂端（影片在那裡）。換場時 load()／revealCur 會自己捲動，所以不能在這裡先捲
 });
 $("secDaysMeta").textContent=DAY_KEYS.length>1?`${DAY_KEYS.length} 場`:"";
 
@@ -1902,21 +2032,45 @@ function shownChanged(){
   players.forEach(x=>x._loader.visibility());
   cancelUnusedPoses();
   if(isOpen("secCharts")) drawCharts();
-  if(isOpen("secScores")) drawTrend();
+  if(isOpen("secScores")||isOpen("secDays")||isOpen("secCompare")) globalViews();
   for(const [vid,fn] of LATER){ if(!vid.isConnected) LATER.delete(vid); else if(shown(vid)){ LATER.delete(vid); fn(); } }  // drop reel <video>s that drawSummary replaced
   revealCur();
   if(S){ render(cur); cmpRender(cmpCur); }  // canvases were 0x0 while hidden
 }
 const topPlayer=k=>{ const ps=DAYS[k].players, n=p=>DAYS[k].data.filter(s=>who(s)===p).length; return ps.length<2?"ALL":ps.reduce((a,p)=>n(p)>n(a)?p:a); };  // 多人場次：拍數最多的那位（一樣多取排前面的）
 function go(day,tab){ const h=`#d${day}`+(tab?`/${tab}`:""); let now=location.hash; try{ now=decodeURIComponent(now); }catch{} if(now===h) route(); else location.hash=h; }  // same alias again (no hashchange) still opens its sections
-function route(){
+let routeRun=0, routePending=false, defaultDay=null;
+async function route(){
+  const run=++routeRun, previousPlayer=pfilter; let target=null, chosen=null; routePending=true;
+  document.querySelector("main").inert=true;
+  players.forEach(hold); cancelPrefetch();
+  try{
+  if(!INDEX&&SESSION_LOADED.size+SESSION_FAILED.size<DAY_KEYS.length){
+    document.querySelector("main").hidden=$("lead").hidden=$("players").hidden=true;
+    players.forEach(x=>x._loader.visibility());
+    await Promise.all([needAllSessions(),needTrend()]);
+  }
+  if(run!==routeRun) return;
   let h=location.hash; try{ h=decodeURIComponent(h); }catch{}  // a hand-typed bad %-escape falls back to home
-  if(!h){ h="#d"+LATEST; if(!S) pfilter=topPlayer(LATEST); try{ history.replaceState(null,"","#d"+encodeURIComponent(LATEST)); }catch{} }  // 沒帶 hash＝最近一場，球員預設拍數最多的；replaceState 不多一筆歷史、也不再觸發 hashchange。有 hash 的舊網址（含 #home）照舊
+  if(!h&&!LATEST) h="#home";
+  if(!h){ defaultDay=LATEST; h="#d"+LATEST; try{ history.replaceState(null,"","#d"+encodeURIComponent(LATEST)); }catch{} }  // 沒帶 hash＝最近一場，球員預設拍數最多的；replaceState 不多一筆歷史、也不再觸發 hashchange。有 hash 的舊網址（含 #home）照舊
   const m=h.match(/^#d(.+?)(?:\/(overview|video|charts|stroke|advice))?$/);
-  const home=!m||!Object.hasOwn(DAYS,m[1]), wasHome=!$("home").hidden;
+  chosen=playerTarget&&playerTarget.day===m?.[1]?playerTarget.player:null; playerTarget=null;
+  const home=!m||!Object.hasOwn(DAYS,m[1]), wasHome=!$("home").hidden; target=home?null:m[1];
+  if(!home){
+    if(!SESSION_LOADED.has(m[1])){
+      document.querySelector("main").hidden=$("lead").hidden=$("players").hidden=true; $("h1Sub").textContent=""; sessionStatus("場次載入中…");
+      players.forEach(x=>x._loader.visibility());
+      await needSession(m[1]); if(run!==routeRun) return; refreshSessionDates();
+    }
+    if(chosen!==null) pfilter=DAYS[m[1]].players.includes(chosen)?chosen:"ALL";
+    if(defaultDay===m[1]&&!S) pfilter=topPlayer(m[1]); defaultDay=null;
+  }
+  routePending=false; document.querySelector("main").inert=false;
+  document.getElementById("sessionError")?.remove(); sessionFailures();
   document.querySelector("main").hidden=$("lead").hidden=$("players").hidden=home; $("home").hidden=!home; $("sub").hidden=!home;  // 一場一頁：header 只留一行（回首頁、日期、球員切換），場次說明在「分數與走勢」
   $("homeLink").textContent=home?"網球練習":"‹ 網球練習"; $("homeLink").title=home?"":"回到所有場次";
-  if(home){ cancelPrefetch(); cancelUnusedPoses(); $("h1Sub").textContent=""; $("sub").textContent=`${DAY_KEYS.length} 場練習`; drawHome(); document.querySelectorAll("video").forEach(hold); players.forEach(x=>x._loader.visibility()); return; }
+  if(home){ cancelPrefetch(); cancelUnusedPoses(); $("h1Sub").textContent=""; $("sub").textContent=`${DAY_KEYS.length} 場練習`; globalViews(); document.querySelectorAll("video").forEach(hold); players.forEach(x=>x._loader.visibility()); return; }
   TAB=m[2]||"";
   if(TAB) for(const sec of SECS) setOpen(sec,!!sec.querySelector(`[data-tab~="${TAB}"]`),true);  // 舊分頁網址：打開那個分頁原本的區、收起其他區（同以前換分頁）；before setDay, so clips in collapsed sections wait (whenShown)
   if(m[1]!==DAY||!S) setDay(m[1]);
@@ -1927,18 +2081,65 @@ function route(){
   if(["overview","charts","advice"].includes(TAB)) toSec(SECS.find(sec=>isOpen(sec.id)));  // 這三個舊分頁沒有播放器，捲到它們的區；影片、每一拍本來就是播放器在最上面
   else if(TAB){ const r=$("stage").getBoundingClientRect(); if(r.top<0||r.bottom>innerHeight) scrollTo({top:Math.max(0,document.querySelector("main").getBoundingClientRect().top+scrollY)}); }  // 影片、每一拍：播放器不在畫面內（橫拿手機被主軸卡擠下去）才捲到它，同 load()
   if(TOP_AFTER){ TOP_AFTER=false; scrollTo({top:0,behavior:"instant"}); }
+  }catch(e){ if(run===routeRun){
+    pfilter=previousPlayer; if(target&&chosen!==null) playerTarget={day:target,player:chosen};
+    document.querySelector("main").hidden=$("lead").hidden=$("players").hidden=true;
+    if(target&&SESSION_LOADED.has(target)){
+      SESSION_LOADED.delete(target); SESSION_FAILED.add(target);
+      DAYS[target]={...(ENTRIES.find(d=>d.id===target)||{id:target}),data:[],players:[]};
+      DAY=null; ALL=[]; S=A=B=null; compareBuilt=false;
+      clearTimeout(mainLoadTimer); mainLoadTimer=null; cancelUnusedPoses(); players.forEach(vid=>resetClip(vid,null));
+    }
+    sessionFailures(); if(!target||!SESSION_FAILED.has(target)) sessionError(e.message,route);
+  } }
+  finally{ if(run===routeRun){ routePending=false; document.querySelector("main").inert=false; if(!ALL_WAIT) sessionStatus(""); } }
 }
 addEventListener("hashchange",route);
+
+let globalBusy=false, compareBuilt=false;
+async function globalViews(){
+  if(!$("home").hidden||isOpen("secScores")) needTrend();
+  if(globalBusy) return;
+  globalBusy=true;
+  const view=()=>$("home").hidden?(isOpen("secScores")||isOpen("secCompare")?"full":"days"):"home", requested=view();
+  try{
+    await (requested==="full"?needAllSessions():needCatalog());
+    if(view()!==requested) return;
+    if(!$("home").hidden||isOpen("secScores")) await needTrend();
+    if(routePending||view()!==requested) return;
+    if(!$("home").hidden) drawHome();
+    else if(S&&!document.querySelector("main").hidden){
+      if(isOpen("secDays")) drawDays();
+      if(isOpen("secScores")){ drawOverview(); drawTrend(); }
+      if(isOpen("secCompare")){
+        if(!compareBuilt){ fillSelect($("selA")); fillSelect($("selB")); compareBuilt=true; }
+        drawPresets(); if(A) $("selA").value=sKey(A); if(B) $("selB").value=sKey(B);
+      }
+    }
+  }catch(e){ sessionError(e.message,globalViews); }
+  finally{ globalBusy=false; if(view()!==requested) globalViews(); }
+}
 
 // ---------- 玩家首頁: sessions per player + long-term trend (web/sessions/trend.json) ----------
 // 每位球員一張卡、每場一列（首頁與「其他場次」共用）。trend＝首頁：卡片底下接走勢圖；否則（展開區）標出目前這場
 function whoCards(trend){
-  const T=window.TREND||[], cnt=p=>Object.values(DAYS).reduce((n,d)=>n+d.data.filter(s=>who(s)===p).length,0), players=[...new Set(Object.values(DAYS).flatMap(d=>d.players))].sort((a,b)=>(b==="me")-(a==="me")||cnt(b)-cnt(a)||a.localeCompare(b));  // the person who films the most comes first
+  const T=window.TREND||[], byPlayer=new Map(), totals=new Map();
+  for(const d of listDays()){
+    const counts=d.counts?null:new Map();
+    if(counts) for(const s of d.data){ const p=who(s); counts.set(p,(counts.get(p)||0)+1); }
+    for(const [p,n] of counts||Object.entries(d.counts)) totals.set(p,(totals.get(p)||0)+n);
+    const date=isoDate(d)||"";
+    for(const p of new Set(d.players)){
+      if(!byPlayer.has(p)) byPlayer.set(p,[]);
+      byPlayer.get(p).push({d,date,n:counts?counts.get(p)||0:playerCount(d,p)});
+    }
+  }
+  const players=[...byPlayer.keys()].sort((a,b)=>(b==="me")-(a==="me")||(totals.get(b)||0)-(totals.get(a)||0)||a.localeCompare(b));
   return `<div class="who">`+players.map(p=>{
-    const days=Object.values(DAYS).filter(d=>d.players.includes(p)).sort((a,b)=>(isoDate(b)||"").localeCompare(isoDate(a)||""));
+    const days=byPlayer.get(p).sort((a,b)=>b.date.localeCompare(a.date));
     const tr=trend?T.filter(t=>t.player===p):[];
-    const rows=days.map(d=>{
-      const g=(d.scores?.groups||[]).filter(g=>g.player===p), n=d.data.filter(s=>who(s)===p).length;
+    const rows=days.map(({d,n})=>{
+      const g=(d.scores?.groups||[]).filter(g=>g.player===p);
       const sc=g.length?[...g].sort((a,b)=>(a.n<5)-(b.n<5)).map(g=>{const note=formNote(g);return `<span>${esc(NAMES[g.kind]||g.kind)} <b class="${note?"single-metric":""}">${scoreText(g.total,g.uncertainty?.total)}</b>${note?`<span class="metric-note">${esc(note)}</span>`:""}</span>`;}).join(" "):"未評分";
       return `<li><a href="#d${encodeURIComponent(d.id)}" data-p="${esc(p)}" data-day="${esc(d.id)}"${!trend&&d.id===DAY?' aria-current="page"':""}><b>${esc(d.label)}${d.slug?`<span class="slug">${esc(d.slug)}</span>`:""}</b><span class="sc">${sc}</span><span class="meta">${n} 拍 · ${esc(d.camera||"沒寫鏡頭")}</span></a></li>`;
     }).join("");
@@ -1949,7 +2150,7 @@ function whoCards(trend){
 function drawHome(){
   const T=window.TREND||[];
   $("home").innerHTML=whoCards(true)+`<p class="caveat">括號與誤差條為 95% 區間：同一場內抽樣的誤差，不是跨日重測。只比同機位、同版本與相同評分項目的場次，差值未超過誤差門檻標「在誤差內」；少於 10 拍不判進退步。缺點改善 = 原本低於 6 分的項目進步；優點退步 = 原本 8 分以上的項目退步。</p>`;
-  $("home").querySelectorAll("a[data-p]").forEach(a=>a.addEventListener("click",()=>{ pfilter=a.dataset.p; }));
+  $("home").querySelectorAll("a[data-p]").forEach(a=>a.addEventListener("click",e=>{ if(!e.button&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey) playerTarget={day:a.dataset.day,player:a.dataset.p}; }));
   $("home").querySelectorAll("svg.spark").forEach(svg=>drawSpark(svg,T.find(t=>t.player===svg.dataset.player&&t.kind===svg.dataset.kind)));
 }
 function drawSpark(svg,t){  // total + consistency per session, oldest left
@@ -1978,7 +2179,7 @@ function drawSpark(svg,t){  // total + consistency per session, oldest left
       if(ci){const bar=mk("g",{class:"error-bar","data-key":key,stroke:color,"stroke-width":1.5});
         mk("line",{x1:x(i),x2:x(i),y1:y(ci[0]),y2:y(ci[1])},bar);
         for(const end of ci)mk("line",{x1:x(i)-4,x2:x(i)+4,y1:y(end),y2:y(end)},bar);}
-      const label=`${DAYS[h[i].session]?.label||h[i].session} ${ITEM[key]} ${v}${ci?`，95% 區間 ${ci.map(x=>x.toFixed(1)).join("–")}`:"，區間不足"} · 鏡頭：${h[i].camera||"沒寫"}${note?` · ${note}`:""}${changed?" · 項目不同":""}`;
+      const label=`${(SESSION_LOADED.has(h[i].session)?DAYS[h[i].session]:catalogDays?.[h[i].session])?.label||h[i].session} ${ITEM[key]} ${v}${ci?`，95% 區間 ${ci.map(x=>x.toFixed(1)).join("–")}`:"，區間不足"} · 鏡頭：${h[i].camera||"沒寫"}${note?` · ${note}`:""}${changed?" · 項目不同":""}`;
       const c=mk("circle",{cx:x(i),cy:y(v),r:radius,fill:key==="consistency"?"var(--panel)":color,stroke:color,role:"img",tabindex:0,"aria-label":label}); const tt=document.createElementNS(NS,"title"); tt.textContent=label; c.append(tt); }
   }
   let lx=-1e9;

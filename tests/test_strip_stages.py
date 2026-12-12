@@ -11,9 +11,14 @@ s = "stages-1"; D = T / "web" / "sessions" / s; (D / "clips").mkdir(parents=True
 W, H, N, C = 240, 320, 120, 60  # clip size, frames, contact frame; prep 0.5 s -> the stages are frames 12, 30, 60, 90
 
 
-def clip(name, gray):
+def clip(name, gray, length=N):
     w = cv2.VideoWriter(str(D / "clips" / name), cv2.VideoWriter_fourcc(*"mp4v"), 60, (W, H))
-    for _ in range(N): w.write(np.full((H, W, 3), gray, np.uint8))
+    assert w.isOpened(), name
+    for i in range(length):
+        im = np.full((H, W, 3), i * 2 if gray is None else gray, np.uint8)
+        if gray is None:
+            cv2.rectangle(im, (30 + i, 120), (80 + i, 220), (200, 170, 155), -1)
+        w.write(im)
     w.release()
 
 
@@ -24,22 +29,23 @@ body = [[*P[i], 1.0] for i in range(17)]
 frames = lambda hole=(): [None if f in hole else body for f in range(N)]
 common = dict(kind="FH", contact=C, prep=0.5, size=[W, H])
 clip("black.mp4", 0); clip("white.mp4", 255)
-w = cv2.VideoWriter(str(D / "clips" / "short.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 60, (W, H))  # ends at frame 80: the finish tile (frame 90) has no picture
-for _ in range(80): w.write(np.full((H, W, 3), 0, np.uint8))
-w.release()
+clip("short.mp4", None, 80)  # frame 79 is the last picture, and finish wants frame 90
+clip("moving.mp4", None)
 strokes = [dict(id=0, src="clips/black.mp4", frames=frames(), **common),
            dict(id=1, src="clips/white.mp4", frames=frames(hole=range(80, N)), **common),  # tracker lost the person after contact
            dict(id=2, src="clips/gone.mp4", frames=frames(), **common),  # the clip file is missing
            dict(id=3, src="clips/short.mp4", frames=frames(), **common)]
 (D / "strokes.json").write_text(json.dumps(strokes), encoding="utf-8")
+moving_stroke = dict(strokes[3], src="clips/moving.mp4")
+(D / "strokes_raw.json").write_text(json.dumps([moving_stroke, strokes[3], dict(moving_stroke, contact=2, prep=None, frames=frames()[:10])]), encoding="utf-8")
 
 for args in (("0",), ("1,5", "--stages")):
     result = subprocess.run([sys.executable, str(T / "tools" / "strip.py"), s, "final", *args], capture_output=True, text=True, encoding="utf-8")
     assert result.returncode != 0 and "拍號" in result.stderr and "1–4" in result.stderr and "Traceback" not in result.stderr, result
 
 
-def run(*args):
-    r = subprocess.run([sys.executable, str(T / "tools" / "strip.py"), s, "final", *args], capture_output=True, text=True, encoding="utf-8")
+def run(*args, which="final", script="strip.py"):
+    r = subprocess.run([sys.executable, str(T / "tools" / script), s, which, *args], capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 0, (args, r.stdout, r.stderr)
     return r
 
@@ -59,6 +65,42 @@ def colour_near(tile, x, y, want):
             if want == "R" and r > 200 and r > b + 120: return True
             if want == "L" and b > 200 and b > r + 120: return True
     return False
+
+
+def read_clip(name):
+    cap = cv2.VideoCapture(str(D / "clips" / name))
+    frames = []
+    try:
+        while True:
+            ok, im = cap.read()
+            if not ok:
+                return frames
+            frames.append(im)
+    finally:
+        cap.release()
+
+
+def check_strip(no, clip_frames, offsets, indices, *args):
+    run(str(no), *args, which="raw")
+    radius = int(H * 0.17)
+    x, y = (int(p * size) for p, size in zip(np.mean(np.array(body[:9])[:, :2], axis=0), (W, H)))
+    expected = []
+    for offset, index in zip(offsets, indices, strict=True):
+        im = cv2.copyMakeBorder(clip_frames[index], radius, radius, radius, radius, cv2.BORDER_CONSTANT)
+        tile = cv2.resize(im[y:y + 2 * radius, x:x + 2 * radius], (200, 200))
+        cv2.putText(tile, f"#{no} {offset:+d}", (4, 18), 0, 0.55, (0, 255, 255), 2)
+        expected.append(tile)
+    ok, jpeg = cv2.imencode(".jpg", np.hstack(expected))
+    assert ok and jpeg.tobytes() == (T / "work" / s / "strip.jpg").read_bytes(), (no, args)
+
+
+moving, short = read_clip("moving.mp4"), read_clip("short.mp4")
+assert (len(moving), len(short)) == (N, 80)
+check_strip(1, moving, range(-8, 5), range(52, 65))
+check_strip(1, moving, (-67, -64, -61, -58), (0, 0, 0, 2), "-67", "-58", "3")
+check_strip(2, short, (35, 28, 21, 14), (79, 79, 79, 74), "35", "10", "-7")
+broken = subprocess.run([sys.executable, str(T / "tools" / "strip.py"), s, "final", "3"], capture_output=True)
+assert broken.returncode != 0, broken
 
 
 # the old call keeps working (positional frame range, strip.jpg), with or without the new flag next to it
@@ -84,5 +126,52 @@ for row in range(4):
 # a dark and a bright picture both carry the colours (checked above); the missing clip falls back to a plain mid-grey picture
 means = [img[row * th:(row + 1) * th, :tw].mean() for row in range(4)]
 assert means[0] < 70 and means[1] > 180 and 40 < means[2] < 140, means
+for col, index in enumerate((12, 30, 60, 60)):
+    assert np.max(np.abs(img[3 * th + 230, col * tw + 10].astype(int) - short[index][230, 10])) <= 3, (col, index)
+run("3", "--stages", which="raw")
+img = cv2.imread(str(out)); th, tw = tiles(img, 1)
+for col, index in enumerate((0, 0, 2, 9)):
+    assert np.max(np.abs(img[230, col * tw + 10].astype(int) - moving[index][230, 10])) <= 3, (col, index)
+
+# Probe the real decoder so the speedup cannot pass by returning fewer tiles or reading the whole clip.
+probe = T / "tools" / "strip_probe.py"
+probe.write_text("""
+import atexit, cv2, runpy
+from pathlib import Path
+
+open_video = cv2.VideoCapture
+counts = [0, 0, 0]
+
+class Capture:
+    def __init__(self, *args):
+        self.cap = open_video(*args)
+
+    def __getattr__(self, name):
+        return getattr(self.cap, name)
+
+    def read(self):
+        counts[0] += 1
+        counts[1] += 1
+        return self.cap.read()
+
+    def grab(self):
+        counts[0] += 1
+        return self.cap.grab()
+
+    def retrieve(self):
+        counts[1] += 1
+        return self.cap.retrieve()
+
+    def release(self):
+        counts[2] += 1
+        self.cap.release()
+
+cv2.VideoCapture = Capture
+atexit.register(lambda: print(*counts))
+runpy.run_path(str(Path(__file__).with_name('strip.py')), run_name='__main__')
+""", encoding="utf-8")
+counts = [tuple(map(int, run("1", *args, which="raw", script=probe.name).stdout.splitlines()[-1].split()))
+          for args in ((), ("--stages",))]
+assert counts == [(65, 14, 1), (91, 4, 1)], counts
 print("ok")
 shutil.rmtree(T.parent)

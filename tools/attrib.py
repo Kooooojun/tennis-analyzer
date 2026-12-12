@@ -29,9 +29,10 @@ def wrist_hands(Ps, prof, E, wh, sz):
 def swing(P, f, wh, wi=16):
     """Wrist path from 0.33 s before a hit sound to 0.07 s after, in torso lengths. The hitter swings into contact;
     the other player's big moves (getting ready for the next ball, walking in) mostly come after it or without a visible wrist."""
-    xy = P[:, wi, :2] * wh; xy[P[:, wi, 2] < 0.2] = np.nan
+    wrist = P[f - 20:f + 5, wi]
+    xy = wrist[:, :2] * wh; xy[wrist[:, 2] < 0.2] = np.nan
     L = np.linalg.norm((P[f - 30:f + 30, 11, :2] + P[f - 30:f + 30, 12, :2] - P[f - 30:f + 30, 23, :2] - P[f - 30:f + 30, 24, :2]) / 2 * wh, axis=1)
-    return np.nansum(np.linalg.norm(np.diff(xy[f - 20:f + 5], axis=0), axis=1)) / np.nanmedian(L) if np.isfinite(L).any() else 0.0
+    return np.nansum(np.linalg.norm(np.diff(xy, axis=0), axis=1)) / np.nanmedian(L) if np.isfinite(L).any() else 0.0
 
 
 def who_hit(Ps, Hd, t, wh):

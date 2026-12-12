@@ -11,6 +11,7 @@ try{
    const context=await browser.newContext(mobile?devices['iPhone 13']:{viewport:{width:1280,height:800}}),page=await context.newPage(),tag=`${engine.name()} ${mobile?'手機':'桌機'}`,errors=[];
    page.on('pageerror',e=>errors.push(e.message));
    await page.goto(f.url+'#home');await page.waitForSelector('body.ready');
+   await page.waitForSelector('#home .sess a');
    if(part!=='arm'){
     const results=await page.evaluate(()=>{
      const old={session:DAY_KEYS[0],date:'2026-01-01',camera:'側面',knee_src:'knee',score_version:10,items:{total:6,consistency:7}},
@@ -40,6 +41,7 @@ try{
     if(process.env.SITE_RESULTS)await page.screenshot({path:`${process.env.SITE_RESULTS}-${engine.name()}-${mobile?'mobile':'desktop'}-trend.png`,fullPage:true});
    }
    if(part!=='trend'){
+    await page.evaluate(()=>go(DAY_KEYS[0],'stroke'));await page.waitForSelector('#strokes button[data-id]');
     const cases=[
      ['接觸不可信',{contact_untrusted:true,serve_arm_conf:null},'擊球格不可信'],
      ['接觸不可信優先於殘留值',{contact_untrusted:true,serve_arm_conf:.9,serve_arm_straight:true},'擊球格不可信'],
@@ -73,7 +75,7 @@ try{
      const response=await route.fetch(),body=(await response.text()).replace(/}\);$/,',"world":null});');
      await ready;await route.fulfill({response,body});
     });
-    await delayed.goto(f.url);await delayed.waitForSelector('body.ready');
+    await delayed.goto(f.url);await delayed.waitForSelector('#strokes button[data-id]');
     await delayed.evaluate(()=>{Object.assign(ALL[0],{kind:'SV',serve_arm_conf:0,serve_arm_straight:null});go(DAY_KEYS[0],'stroke');load(0,false);});
     if(!(await delayed.locator('#cElbow').textContent()).includes('沒有資料'))failures.push(`${tag}：載入前不能猜缺3D`);
     release();await delayed.waitForFunction(()=>S?.frames);

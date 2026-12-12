@@ -3,9 +3,10 @@
 import math
 import sys
 import re
+from bisect import bisect_left
 import numpy as np
 from platform_util import utf8_stdout
-from trend import NAMES, _entry, compare
+from trend import AGGREGATE_ITEMS, BASE_N, MIN_N as TREND_MIN_N, NAMES, _cons_set, _entry, _scored, _series, compare
 from score import METRICS, MIN_N, _value
 
 utf8_stdout()
@@ -13,6 +14,7 @@ utf8_stdout()
 STATS = dict(median=np.median, mean=np.mean, min=np.min, max=np.max, n=len)
 SCORE_STATS = ("median", "spread", "n", "score", "cons")
 GROUP_KEYS = ("total", "form", "consistency", "power", "uncapped")
+DATED = re.compile(r"\d{4}-\d{2}-\d{2}")
 PRACTICE_REPS = r"(?<![#\d.])\d+(?:\.\d+)?\s*(?:次|下|組|遍)"
 
 
@@ -168,6 +170,84 @@ def _look_errs(look, strokes, player=None):
     return errs
 
 
+def _change_entry(run, group):
+    h = _entry(run, group)
+    h["items"].update({k: group.get(k) for k in GROUP_KEYS})
+    h["uncertainty"].update(group.get("uncertainty") or {})
+    form = tuple(sorted(m for m, x in group["metrics"].items() if x["score"] is not None and not METRICS.get(m, {}).get("power")))
+    power = tuple(sorted(m for m, x in group["metrics"].items() if x["score"] is not None and METRICS.get(m, {}).get("power")))
+    h["component_sets"] = {"form": form, "power": power, "uncapped": (form, tuple(h["cons_set"]))}
+    h["items"].update({m + ".cons": x["cons"] for m, x in group["metrics"].items()})
+    h["uncertainty"].update({m + ".cons": (x.get("uncertainty") or {}).get("cons") for m, x in group["metrics"].items()})
+    return h
+
+
+def _change_flags(scores, group, runs):
+    identity = group["player"], group["kind"]
+    history = []
+    for run in runs:
+        if run.get("session") == scores.get("session") or not DATED.fullmatch(str(run.get("date"))): continue
+        if (str(run["date"]), run.get("session", "")) >= (str(scores.get("date", "")), scores.get("session", "")): continue
+        old = next((g for g in run.get("groups", []) if (g["player"], g["kind"]) == identity), None)
+        if old is not None: history.append(_change_entry(run, old))
+    history.sort(key=lambda h: (h["date"], h["session"]))
+    return compare([*history, _change_entry({"session": "", **scores}, group)]) if DATED.fullmatch(str(scores.get("date"))) else []
+
+
+class ChangeHistory:
+    """Index the authoritative score snapshot once, on the first directional claim."""
+
+    def __init__(self, runs):
+        self.runs = runs
+        self._index = None
+
+    def _build(self):
+        dated = [r for r in self.runs if DATED.fullmatch(str(r.get("date")))]
+        sessions = [r["session"] for r in dated]
+        if any(not isinstance(s, str) for s in sessions) or len(set(sessions)) != len(sessions):
+            return {}
+        current, buckets = {}, {}
+        for pos, run in enumerate(sorted(dated, key=lambda r: (r["date"], r["session"]))):
+            for group in run.get("groups", []):
+                identity = group["player"], group["kind"]
+                key = id(run), identity
+                if key in current: continue  # the checker uses the first group with that identity
+                row = _change_entry(run, group)
+                series = tuple(_series(row))
+                if any(v != v for v in (*series, row["n"])):  # NaN comparisons cannot use bucket equality
+                    return {}
+                position = pos, row
+                searches = []
+                if row["n"] >= TREND_MIN_N and series[0] and row["score_version"] is not None:
+                    aggregate = (frozenset(_scored(row["items"])), frozenset(_cons_set(row)))
+                    for item, value in row["items"].items():
+                        if value is None: continue
+                        bucket = (identity, series, item, aggregate if item in AGGREGATE_ITEMS else None,
+                                  row["component_sets"].get(item))
+                        matches = buckets.setdefault(bucket, [])
+                        matches.append(position)
+                        searches.append(matches)
+                current[key] = pos, row, searches
+        return current
+
+    def flags(self, scores, group):
+        if self._index is None:
+            try:
+                self._index = self._build()
+            except (AttributeError, KeyError, TypeError, ValueError):
+                # The legacy scan sees malformed rows only when they qualify for this claim.
+                self._index = {}
+        entry = self._index.get((id(scores), (group["player"], group["kind"])))
+        if entry is None: return _change_flags(scores, group, self.runs)
+        pos, row, searches = entry
+        candidates = {}
+        for matches in searches:
+            end = bisect_left(matches, pos, key=lambda old: old[0])
+            candidates.update(matches[max(0, end - BASE_N):end])
+        # Keep the exact compare() baselines, including rows whose missing SEM blocks a claim.
+        return compare([*(candidates[i] for i in sorted(candidates)), row])
+
+
 def _change_errors(finding, scores, runs):
     """Check directional claims against the same score histories as trend.py."""
     text = finding.get("title", "") + "。" + finding.get("text", "")
@@ -195,31 +275,14 @@ def _change_errors(finding, scores, runs):
     identities = {(c.get("player") or "me", c.get("kind")) for c in finding.get("cite", []) if isinstance(c, dict) and "kind" in c}
     if not identities: return ["進退步宣稱缺少球員與拍種的群組引用"]
 
-    def entry(run, group):
-        h = _entry(run, group)
-        h["items"].update({k: group.get(k) for k in GROUP_KEYS})
-        h["uncertainty"].update(group.get("uncertainty") or {})
-        form = sorted(m for m, x in group["metrics"].items() if x["score"] is not None and not METRICS.get(m, {}).get("power"))
-        power = sorted(m for m, x in group["metrics"].items() if x["score"] is not None and METRICS.get(m, {}).get("power"))
-        h["component_sets"] = {"form": form, "power": power, "uncapped": [form, h["cons_set"]]}
-        h["items"].update({m + ".cons": x["cons"] for m, x in group["metrics"].items()})
-        h["uncertainty"].update({m + ".cons": (x.get("uncertainty") or {}).get("cons") for m, x in group["metrics"].items()})
-        return h
-
     errors = []
     for player, kind in identities:
         group = next((g for g in scores.get("groups", []) if (g["player"], g["kind"]) == (player, kind)), None)
         if group is None:
             errors.append(f"{kind}沒有足夠的誤差估計，不能宣稱進步或退步")
             continue
-        history = []
-        for run in runs:
-            if run.get("session") == scores.get("session") or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(run.get("date"))): continue
-            if (str(run["date"]), run.get("session", "")) >= (str(scores.get("date", "")), scores.get("session", "")): continue
-            old = next((g for g in run.get("groups", []) if (g["player"], g["kind"]) == (player, kind)), None)
-            if old is not None: history.append(entry(run, old))
-        history.sort(key=lambda h: (h["date"], h["session"]))
-        flags = {f["item"]: f for f in compare([*history, entry({"session": "", **scores}, group)])} if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(scores.get("date"))) else {}
+        history_flags = runs.flags(scores, group) if isinstance(runs, ChangeHistory) else _change_flags(scores, group, runs)
+        flags = {f["item"]: f for f in history_flags}
         names = {**NAMES, "form": "技術", "power": "力量", "uncapped": "未壓前總分"}
         cited_items = [c["metric"] + (".cons" if c.get("stat") == "cons" else "") for c in finding.get("cite", []) if isinstance(c, dict) and isinstance(c.get("metric"), str)
                        and (c.get("player") or "me", c.get("kind")) == (player, kind)]

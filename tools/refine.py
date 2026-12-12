@@ -4,7 +4,7 @@
 #   {"default_off": 0, "off": {"5": -21}, "set": {"65": {"drill": "rally"}}, "drop": [39, 50]}
 # Always starts from strokes_raw.json, so re-running with an edited refine.json is safe.
 from common import session, work, web, load, save
-from metrics import measure_clip, arm_checks, form_checks
+from metrics import measure_clip, arm_checks, form_checks, index_hit_times, previous_hit
 
 s = session(); D = web(s); C = load(work(s) / "refine.json", {})
 d = load(D / "strokes_raw.json")
@@ -13,11 +13,13 @@ off = lambda r: C.get("off", {}).get(str(r["id"] + 1), C.get("default_off", 0))
 untrusted = lambda r: C.get("set", {}).get(str(r["id"] + 1), {}).get("contact_untrusted", r.get("contact_untrusted")) is True
 err = max([abs(v - r[k]) for r in d if not untrusted(r) for m in [measure_clip(r["frames"], r["contact"], r.get("size"), r.get("world"), hand_of(r))]
            for k in ("knee", "knee3d", "contact_h", "contact_fwd", "elbow") if r.get(k) is not None and (v := m.get(k)) is not None], default=0)  # None now = gated (e.g. contact_fwd for a front / back camera), not 0; prep follows the previous hit, which this check does not pass
-hits = [(r["video"], r.get("player"), r["t"] + off(r) / 60) for r in d if r["id"] + 1 not in C.get("drop", []) and not untrusted(r)]
+hits = index_hit_times((r["video"], r.get("player"), r["t"] + off(r) / 60) for r in d
+                       if r["id"] + 1 not in C.get("drop", []) and not untrusted(r))
 def prev_in_clip(r, c):
-    """Clip frame of the same player's previous kept hit in this video (None if none or before the clip), bounds the prep search."""
-    t = r["t"] + off(r) / 60; ts = [h for v, p, h in hits if v == r["video"] and p == r.get("player") and h < t - 1e-6]
-    return c - round((t - max(ts)) * 60) if ts else None
+    """Clip frame of the same player's previous kept hit in this video, bounds the prep search."""
+    t = r["t"] + off(r) / 60
+    prev = previous_hit(hits, r["video"], r.get("player"), t)
+    return c - round((t - prev) * 60) if prev is not None else None
 print(f"clip vs full-video metrics at the raw contact: max diff {err:.1f} (a few degrees is coordinate rounding; much more means strokes_raw.json is stale)")
 out = []
 for r in d:

@@ -34,4 +34,10 @@ x0, y0, w, h = wide(np.array([960, 600]), 150, 1920, 1080)
 t = brighten(cut(im, x0, y0, w, h)); b = t[500 - y0, 1000 - x0].astype(int); g = t[5, 5].astype(int)
 assert g.mean() > 70 and np.abs(b - g).max() > 60, (b, g)
 assert (np.abs(t.astype(int) - g).max(axis=2) > 60).sum() >= 20  # 球仍有約 28 個像素（6 px 圓）
+
+# 三色通道各走過全部 256 階，保留原有的 gamma 及向下取整。
+ramp = np.arange(256, dtype=np.uint8).reshape(16, 16)
+rgb = np.stack((ramp, ramp[::-1], ramp.T), axis=-1)
+expected = np.array([int(255 * (int(x) / 255) ** 0.6) for x in rgb.flat], np.uint8).reshape(rgb.shape)
+np.testing.assert_array_equal(brighten(rgb), expected)
 print("crop tests ok")

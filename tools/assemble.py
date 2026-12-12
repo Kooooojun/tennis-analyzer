@@ -2,7 +2,7 @@
 import collections, hashlib, json, sys, numpy as np
 from common import session, work, load, save, size, track_file, players, profile_for
 from profiles import load_session_profiles
-from metrics import measure_full, hand_gate
+from metrics import measure_full, hand_gate, index_hit_times, previous_hit
 from kind import PREFILL_MIN
 from platform_util import read_text
 
@@ -69,25 +69,36 @@ def main():
     if typo := [(i, n) for i, n in who.items() if n is not None and n not in NAMES]:
         sys.exit(f"labels.txt names a player that is not in players.txt {sorted(NAMES)}: {typo[:5]}")
 
-    P = {}; WD = {}; SZ = {}; out = []
-    def pose(c):  # cached pose of the track that swung ('@' only renames, it keeps that body) + proxy size; key (video, track)
-        key = (c["v"], c.get("track", 0))
-        if key not in P:
-            P[key] = np.load(track_file(Wd / c["v"], "pose", key[1])).astype(float)
-            wp = track_file(Wd / c["v"], "pose_world", key[1]); WD[key] = np.load(wp).astype(float) if wp.exists() else None  # old sessions: no 3D
-        if c["v"] not in SZ: SZ[c["v"]] = size(Wd / c["v"] / "proxy.mp4")
-        return key
+    SZ = {}; tracks = {}; out = []
+
+    def pose(key):
+        v, track = key
+        return np.load(track_file(Wd / v, "pose", track), mmap_mode="r")
+
+    class PoseTracks:
+        """Open one read-only map at a time on each pass of the hand gate."""
+
+        def __init__(self, keys):
+            self.keys = keys
+
+        def __iter__(self):
+            return (pose(key) for key in self.keys)
+
     name = lambda i: player_of(i, who, C)
     # Racket hand / backhand type per player: work/<s>/profiles.json, then work/profiles.json (per name), else guessed from this session's video (flagged hand_guess);
     # an unsure guess stops here: a wrong hand mirrors FH/BH, elbow and contact checks for every stroke
     PROF, WHERE = load_session_profiles(s); H = {}; vids = {}; unsure = {}
     for r in rows:
-        if r[1] != "x": c = C[int(r[0])]; vids.setdefault(name(int(r[0])), {}).setdefault(pose(c), []).append(c["t"])
+        if r[1] == "x": continue
+        i = int(r[0]); c = C[i]; v = c["v"]; key = (v, c.get("track", 0))
+        if v not in SZ: SZ[v] = size(Wd / v / "proxy.mp4")
+        tracks.setdefault(key, []).append(r)
+        vids.setdefault(name(i), {}).setdefault(key, []).append(c["t"])
     for nm, cs in vids.items():
         p = profile_for(PROF, nm)
         if p: H[nm] = dict(hand=p["hand"], hand_guess=False, backhand=p["backhand"]); print(f"player {nm}: hand {p['hand']}, backhand {p['backhand']} ({WHERE[nm]})")
         else:
-            g, ratio, why = hand_gate([P[k] for k in cs], [SZ[k[0]] for k in cs], list(cs.values()))
+            g, ratio, why = hand_gate(PoseTracks(cs), [SZ[k[0]] for k in cs], list(cs.values()))
             if g is None: unsure[nm] = why; continue
             H[nm] = dict(hand=g, hand_guess=True, backhand=None)
             print(f"player {nm}: hand {g} GUESSED (wrist speed ratio {ratio}, wrist height agrees). Ask the user for the hand and backhand type, then write work/<s>/profiles.json: " + json.dumps({nm: {"hand": g, "backhand": "two"}}))
@@ -95,15 +106,20 @@ def main():
         sys.exit("cannot tell the racket hand of " + "; ".join(f"{nm} ({why})" for nm, why in unsure.items()) + ". Ask the user, then write work/<s>/profiles.json (or work/profiles.json when the hand is the same in every session), e.g. "
                  + json.dumps({nm: {"hand": "R", "backhand": "two"} for nm in unsure}) + " and re-run")
     if w := rename_warning(rows, C, who, {n: h["hand"] for n, h in H.items()}): print(w)
-    kept = [(C[int(r[0])]["v"], name(int(r[0])), C[int(r[0])]["t"]) for r in rows if r[1] != "x"]  # prep stops at the same player's previous hit
-    for r in sorted(rows, key=lambda r: int(r[0])):
-        if r[1] == "x": continue
-        i = int(r[0]); c = C[i]; key = pose(c); h = H[name(i)]
-        pt = [t for v, nm, t in kept if v == c["v"] and nm == name(i) and t < c["t"] - 1e-6]
-        m = measure_full(P[key], c["t"], SZ[c["v"]], WD[key], h["hand"], max(pt) if pt else None)
-        out.append(dict(t=round(c["t"], 3), video=c["v"], vn=c["vn"], cand=i, arc=round(c["arc"], 2), track=key[1], player=name(i),
-                        size=SZ[c["v"]], **h, kind=r[1], drill=None if r[1] == "SV" or r[2] == "-" else r[2], **m))
-    out.sort(key=lambda x: (x["vn"], x["t"]))
+    kept = index_hit_times((C[i]["v"], name(i), C[i]["t"])
+                           for i in (int(r[0]) for r in rows if r[1] != "x"))
+    for (v, track), hits in tracks.items():
+        P = pose((v, track))  # '@' only renames, it keeps the track that swung
+        wp = track_file(Wd / v, "pose_world", track)
+        world = np.load(wp, mmap_mode="r") if wp.exists() else None  # old sessions: no 3D
+        for r in hits:
+            i = int(r[0]); c = C[i]; nm = name(i); h = H[nm]
+            pt = previous_hit(kept, v, nm, c["t"])
+            m = measure_full(P, c["t"], SZ[v], world, h["hand"], pt, dtype=float)
+            out.append(dict(t=round(c["t"], 3), video=v, vn=c["vn"], cand=i, arc=round(c["arc"], 2), track=track, player=nm,
+                            size=SZ[v], **h, kind=r[1], drill=None if r[1] == "SV" or r[2] == "-" else r[2], **m))
+        del P, world
+    out.sort(key=lambda x: (x["vn"], x["t"], x["cand"]))  # Keep candidate order for tied times.
     save(Wd / "strokes_all.json", out)
     print(len(out), "strokes", dict(collections.Counter((x["player"], x["kind"], x["drill"]) for x in out)))
     if w := bulk_warning(rows): print(w)

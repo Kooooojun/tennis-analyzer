@@ -137,7 +137,7 @@ def prep(*a):
 
 
 W = R / "work" / "synth"
-r = prep("synth", "2"); assert r.returncode == 0
+r = prep("synth", "2", "--parallel"); assert r.returncode == 0
 assert "來源比例" not in r.stderr and "沒有 3D 姿態" not in r.stderr and "舊 work" not in r.stderr
 assert r.stdout.splitlines()[-1] == "ready: 2 videos -> work/synth", r.stdout
 assert (W / "videos.json").read_text(encoding="utf-8") == '["A x", "b"]\n'  # case-insensitive name order; a space stays inside one name
@@ -185,8 +185,10 @@ for name, src, pw, ph in (("b", V / "b.mp4", 960, 540), ("A x", V / "A x.MOV", 5
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "30", "-f", "mp4", str(tmp / f"{mode}.mp4")], check=True)
     assert (tmp / "main.mp4").read_bytes() == (tmp / "branch.mp4").read_bytes(), "libx264 16:9 合成片整檔相同"
 
-ALWAYS = {"people.txt", "src_fps.txt", "pose_method.txt"}  # rewritten every run by design
-mt = lambda: {p: p.stat().st_mtime_ns for p in W.rglob("*") if p.is_file() and p.name not in ALWAYS and p.name != "videos.json"}
+MARKERS = {"people.txt", "src_fps.txt", "pose_method.txt", "videos.json"}
+for p in W.rglob("*"):
+    if p.name in MARKERS: os.utime(p, (old, old))
+mt = lambda: {p: p.stat().st_mtime_ns for p in W.rglob("*") if p.is_file()}
 before = mt()
 assert prep("synth", "2").returncode == 0
 assert mt() == before, "second run must do no work"
@@ -274,9 +276,9 @@ assert np.load(D / "sounds.npy").shape == (0, 4) and np.load(D / "events.npy").s
 assert (D / "lag.txt").read_text(encoding="utf-8").strip() == "0 pose"
 assert np.load(D / "ball.npy").shape == (24, 3) and np.isnan(np.load(D / "ball.npy")).all()
 assert not list(D.glob("*.part"))
-before = {p: p.stat().st_mtime_ns for p in D.iterdir() if p.name not in ALWAYS}
+before = {p: p.stat().st_mtime_ns for p in D.iterdir()}
 assert prep("silent", "1").returncode == 0
-assert before == {p: p.stat().st_mtime_ns for p in D.iterdir() if p.name not in ALWAYS}
+assert before == {p: p.stat().st_mtime_ns for p in D.iterdir()}
 
 # 舊非 16:9 proxy 沒版本記錄時，重建後連帶重算姿態與事件；16:9 不需版本檔。
 assert not (W / "b" / "proxy_filter.txt").exists()
@@ -330,7 +332,7 @@ assert (HW / "cands.json").read_bytes() == cands_hit
 # a failing step stops prep with that step's exit code, through the re-run-under-venv hop too
 (R / "tools" / "hits.py").write_text("import sys; sys.exit(7)\n", encoding="utf-8")
 (W / "b" / "sounds.npy").unlink()
-assert prep("synth", "2").returncode == 7
+assert prep("synth", "2", "--parallel").returncode == 7
 (R / "tools" / "seven.py").write_text("import sys; sys.exit(7)\n", encoding="utf-8")
 assert subprocess.run([sys.executable, str(R / "tools" / "run.py"), "seven.py"]).returncode == 7
 

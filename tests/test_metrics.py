@@ -3,7 +3,20 @@ import sys
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from metrics import _swing_dir, _swing_vec, _prep, PREP_WIN
+from metrics import _rmed, _swing_dir, _swing_vec, _prep, PREP_WIN
+
+np.testing.assert_array_equal(_rmed(np.arange(1., 7.), 2), [2., 2.5, 3., 4., 4.5, 5.])
+mixed = np.array([np.nan, np.inf, -np.inf, np.inf, np.nan, 2., -1., np.nan, -0., 0.])
+np.testing.assert_array_equal(_rmed(mixed, 1), [np.nan] * 4 + [np.inf, .5, .5, -.5, 0., 0.])
+max_float = np.finfo(float).max
+np.testing.assert_array_equal(_rmed(np.full(5, max_float), 2), [max_float, np.inf, max_float, np.inf, max_float])
+tiny_negative = np.nextafter(0., -1.)
+zeros = _rmed(np.array([tiny_negative, -0., -0., -0.]), 1)
+np.testing.assert_array_equal(zeros, [0., 0., 0., 0.])
+np.testing.assert_array_equal(np.signbit(zeros), [True, False, False, False])
+single_precision = _rmed(np.array([np.nan, np.nan, np.nan, 0., 13.], dtype=np.float32), 2)
+np.testing.assert_array_equal(single_precision, [np.nan, 0., 6.5, 6.5, 6.5])
+assert single_precision.dtype == np.float64
 
 J = dict(rw=0, lh=1, rh=2)
 

@@ -3,6 +3,7 @@
 import os, shutil, subprocess, sys, time
 from functools import lru_cache
 from pathlib import Path
+from stat import S_ISREG
 
 UTF8_HINT = "請以 UTF-8 儲存；用 Write 工具寫檔，不要用 shell 重導向（>、Set-Content）"
 
@@ -28,6 +29,21 @@ def read_text(p):
 def write_text(p, s):
     with open(p, "w", encoding="utf-8", newline="\n") as f:  # LF on Windows too: candidates.py fingerprints labels.txt bytes
         f.write(s)
+
+
+def write_changed(p, text):
+    """Write UTF-8 text only if the output bytes differ. Return whether it was written."""
+    data = text.encode("utf-8")
+    chunk = 1024 * 1024
+    try:
+        if S_ISREG(os.stat(p).st_mode):
+            with open(p, "rb") as old:
+                if all(old.read(chunk) == data[i:i + chunk] for i in range(0, len(data), chunk)) and not old.read(1):
+                    return False
+    except (FileNotFoundError, PermissionError):
+        pass  # If comparison is unavailable, let the normal write succeed or report its own error.
+    write_text(p, text)
+    return True
 
 
 def retry(fn, tries=5, wait=0.2):
