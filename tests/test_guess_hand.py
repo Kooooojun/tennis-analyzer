@@ -29,6 +29,6 @@ import ast
 src = (Path(__file__).resolve().parent.parent / "tools/candidates.py").read_text(encoding="utf-8")
 fn = {n.name: n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}
 g = {}; exec(ast.get_source_segment(src, fn["guess"]), g)
-assert g["guess"](dict(v="a", t=1.0, track=0, hand=None)) == "?"
+assert g["guess"](dict(v="a", t=1.0, track=0, hand=None), None, None, None) == "?"
 assert "hand=prof[k]" in src, "cands.json 'hand' must be the profile hand only, not the guessed one"
 print("prefill OK")

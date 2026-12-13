@@ -3,6 +3,7 @@ import os, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import platform_util as pu
+from common import save
 
 T = Path(tempfile.mkdtemp())
 
@@ -19,6 +20,46 @@ for enc in ("utf-16", "cp950"):
 # write_text: UTF-8, LF only
 pu.write_text(T / "c.txt", "一\n二\n")
 assert (T / "c.txt").read_bytes() == "一\n二\n".encode("utf-8")
+
+# Derived JSON compares bytes and keeps the original format in both modes.
+for compact, original, updated in (
+    (False, '{\n "球員": "白"\n}', '{\n "球員": "黑"\n}'),
+    (True, '{"球員":"白"}', '{"球員":"黑"}'),
+):
+    p = T / "結果.json"
+    save(p, {"球員": "白"}, compact=compact)
+    assert p.read_bytes() == original.encode("utf-8")
+    os.utime(p, (1000, 1000))
+    t = p.stat().st_mtime_ns
+    save(p, {"球員": "白"}, compact=compact)
+    assert p.stat().st_mtime_ns == t, "identical JSON must leave the file timestamp alone"
+    save(p, {"球員": "黑"}, compact=compact)
+    assert p.read_bytes() == updated.encode("utf-8") and p.stat().st_mtime_ns != t
+
+p = T / "c.txt"
+p.write_bytes("一\r\n二\r\n".encode("utf-8"))
+assert pu.write_changed(p, "一\n二\n") and p.read_bytes() == "一\n二\n".encode("utf-8")
+assert not pu.write_changed(p, "一\n二\n")
+chunk = "x" * (1024 * 1024)
+assert pu.write_changed(p, chunk + "餘")
+assert not pu.write_changed(p, chunk + "餘")
+assert pu.write_changed(p, chunk) and p.read_bytes() == chunk.encode("utf-8")
+os.utime(p, (1000, 1000))
+t = p.stat().st_mtime_ns
+pu.write_text(p, chunk)
+assert p.stat().st_mtime_ns != t, "plain write_text still writes unconditionally"
+if os.name == "posix" and os.geteuid() != 0:
+    p.chmod(0o200)
+    try:
+        assert pu.write_changed(p, "只可寫\n")
+    finally:
+        p.chmod(0o600)
+    assert p.read_bytes() == "只可寫\n".encode("utf-8")
+try:
+    pu.write_changed(T / "missing" / "result.txt", "x")
+    raise AssertionError("write errors must propagate")
+except FileNotFoundError:
+    pass
 
 # retry: transient PermissionError then success; permanent -> raises after 5 tries
 calls = []

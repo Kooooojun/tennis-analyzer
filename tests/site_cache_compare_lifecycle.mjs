@@ -21,7 +21,7 @@ try{
      await page.route('**/*cmp-reload*',async route=>{await new Promise(resolve=>setTimeout(resolve,250));await route.continue();});
      await page.evaluate(()=>{
       for(const id of [1,2]){ALL[id].src+='?cmp-reload=1';ALL[id].contact=110;}
-      PRESETS.push({day:DAY_KEYS[0],a:[DAY_KEYS[0],2],b:[DAY_KEYS[0],3],label:'切換比較'});drawPresets();$('presets').lastElementChild.click();
+      DAYS[DAY_KEYS[0]].presets.push({a:2,b:3,label:'切換比較'});drawPresets();$('presets').lastElementChild.click();
      });
      await page.waitForTimeout(100);
      const loading=await page.evaluate(()=>({frame:cmpCur,edge:vB._edgeWait,paused:vA.paused,ready:[vA.readyState,vB.readyState]}));

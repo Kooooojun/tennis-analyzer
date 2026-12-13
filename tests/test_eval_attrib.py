@@ -4,7 +4,7 @@ import sys, numpy as np
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import attrib
-from attrib import who_hit, wrist_hands
+from attrib import swing, who_hit, wrist_hands
 
 def person(move_from, move_to, wrist=16):
     P = np.zeros((200, 33, 3)); P[:, :, 2] = 1.0
@@ -22,6 +22,12 @@ assert who_hit(Ps, {0: None, 1: None}, 100 / 60, wh) == 1  # 沒 profile：兩�
 lefty = person(0, 125, wrist=15)  # 只有左手腕在擊球窗內動
 assert who_hit({0: lefty, 1: hitter}, {0: None, 1: "R"}, 100 / 60, wh) == 0  # 兩隻都比：左手腕的人贏（與 hitter 平手時取先者；這裡驗證左手腕有算）
 assert who_hit({0: lefty, 1: hitter}, {0: "R", 1: "R"}, 100 / 60, wh) == 1  # 猜成 R：只比右手腕，hitter 贏
+# 擊球窗外的腕部座標不參與比例換算，無論該座標的大小。
+outside = hitter.copy()
+outside[[0, 79, 105, -1], 16, 0] = np.finfo(outside.dtype).max
+aspect = np.array((2., 1.))
+with np.errstate(over="raise"):
+    assert swing(outside, 100, aspect) == swing(hitter, 100, aspect)
 calls = []
 attrib.matched = lambda P, E, wh, h: {1.0: (1.0, 0, 0, 0.5, 2.0)}
 attrib.hand_gate = lambda Ps, sz, ts: (calls.append(ts) or ("R", 2.0, "ok"))

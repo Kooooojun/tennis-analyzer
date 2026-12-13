@@ -5,16 +5,19 @@
 # Several people tracked (prep.sh people > 1): first writes work/<s>/players.jpg (each tracked person over time) and a players.txt
 # template '<video no> <track> ?' to fill with names, then stops. Each hit goes to the person whose wrist swung most into it (swing()),
 # and labels.txt lines carry '@name' so a wrong prefill can be corrected.
-import sys, cv2, numpy as np
+import hashlib, json, re, sys, cv2, numpy as np
 import warnings; warnings.filterwarnings("ignore")
-from common import ROOT, session, work, videos, save, tracks, track_file, players, size, FPS, profile_for
+from itertools import groupby
+from tempfile import NamedTemporaryFile
+from common import ROOT, TOOLS, session, work, videos, tracks, track_file, players, size, FPS, profile_for, save
+from common import file_sha256, read_cache, write_cache
 from profiles import load_session_profiles
 from kind import classify, prefill
 from crop import square, wide, cut, brighten
 from attrib import matched, wrist_hands, who_hit, unnamed
 from match import edge_skipped, HEAD, TAIL
 from assemble import cands_fp
-from platform_util import imwrite, read_text, unlink, write_text
+from platform_util import imwrite, read_text, replace, unlink, write_text
 from proxy import map_pose
 
 OFF = [-45, -25, -8, 0, 12]  # --legacy sheets: 24 candidates per sheet, 5 small square crops each
@@ -43,26 +46,73 @@ def tile(cap, Ps, f, label, mark=None):
 def frames(src, ts):
     """{t: frame} for times ts (s) from video src: one seek, then decode forward, keeping only the frame nearest each time
     (the source may be 59.94 fps: times, not frame numbers). None where the clip has no frame."""
-    cap = cv2.VideoCapture(str(src)); cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, min(ts) - 0.1) * 1000); best = {t: (0.03, None) for t in ts}
-    while True:
-        ok, im = cap.read()
-        if not ok: break
-        now = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
-        for t in ts:
-            if abs(now - t) < best[t][0]: best[t] = (abs(now - t), im)
-        if now > max(ts) + 0.05: break
-    cap.release()
-    return {t: b[1] for t, b in best.items()}
+    def scan(cap, sparse):
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, min(ts) - 0.1) * 1000)
+        best = {t: (0.03, None) for t in ts}
+        end = max(ts) + 0.05
+        while True:
+            ok, im = (cap.grab(), None) if sparse else cap.read()
+            if not ok:
+                break
+            now = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+            closer = [(t, abs(now - t)) for t in ts if abs(now - t) < best[t][0]]
+            if sparse and closer:
+                ok, im = cap.retrieve()
+                if not ok or cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 != now:
+                    return None
+            for t, dt in closer:
+                best[t] = dt, im
+            if now > end:
+                break
+        return {t: b[1] for t, b in best.items()}
+
+    for try_sparse in (True, False):
+        cap = cv2.VideoCapture(str(src))
+        try:
+            # FFmpeg timestamps are available after grab; other backends retain read().
+            sparse = try_sparse and cap.isOpened() and cap.getBackendName() == "FFMPEG"
+            result = scan(cap, sparse)
+            if result is not None:
+                return result
+        finally:
+            cap.release()
 
 
-def readable(p):
-    """True when OpenCV decodes a frame of video p (opens but cannot decode = a codec it lacks: use the proxy)."""
-    cap = cv2.VideoCapture(str(p)); ok = cap.read()[0]; cap.release()
-    return ok
+def video_backend(p, check_frame=False):
+    """Originals must decode a frame before use; opening alone does not prove codec support."""
+    cap = cv2.VideoCapture(str(p))
+    try:
+        if cap.isOpened() and (not check_frame or cap.read()[0]):
+            return cap.getBackendName()
+    finally:
+        cap.release()
 
 
 def text(t, s, y=22, c=(0, 255, 255)):
     cv2.putText(t, s, (5, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3); cv2.putText(t, s, (5, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, c, 1)
+
+
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def write_sheet(path, image, quality):
+    """Hash the rendered bytes before publishing, so a partial write cannot become a valid cache hit."""
+    tmp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}.", suffix=".jpg", delete=False) as f:
+            tmp = f.name
+        if not imwrite(tmp, image, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+            return None
+        sha = file_sha256(tmp)
+        replace(tmp, path)
+        return sha
+    except OSError as err:
+        print(f"warning: could not write {path}: {err}", file=sys.stderr)
+        return None
+    finally:
+        if tmp is not None:
+            unlink(tmp)
 
 
 def sheet(c, idx, Ps, mark, src, low, padded=False):
@@ -102,7 +152,7 @@ def sheet(c, idx, Ps, mark, src, low, padded=False):
     g = np.hstack(g); pad = 4 * TILE[0] - g.shape[1]
     g = np.hstack([g, np.zeros((TILE[1], pad, 3), np.uint8)]) if pad >= 0 else cv2.resize(g, (4 * TILE[0], TILE[1]))
     if low: text(g, "proxy resolution only (no original video): the ball is small", TILE[1] - 12, (0, 0, 255))
-    return np.vstack(rows + [g])
+    return np.vstack(rows + [g]), all(im is not None for im in F.values())
 
 
 s = session(); Wd = work(s); V = videos(s); T = {v: tracks(Wd / v) for v in V}
@@ -127,84 +177,180 @@ PROF = load_session_profiles(s)[0]
 hand = lambda name: (profile_for(PROF, name) or {"hand": None})["hand"]  # racket hand; None = no profile yet: look at both wrists (assemble.py guesses it later)
 
 
-def guess(c):
+def guess(c, pose, world, sz):
     """Pre-fill for labels.txt: the automatic stroke kind when confident, else '?' (you still confirm it and add the drill)."""
     if not c["hand"]: return "?"  # FH/BH flip with the hand: no profile, no guess
-    v, key = c["v"], (c["v"], c["track"]); wp = track_file(Wd / v, "pose_world", c["track"])
-    if key not in poses: poses[key] = np.load(track_file(Wd / v, "pose", c["track"]))
-    if key not in worlds: worlds[key] = np.load(wp) if wp.exists() else None
-    if v not in sizes: sizes[v] = size(Wd / v / "proxy.mp4")  # one open per video (and size() exits on an unreadable proxy)
-    k = classify(poses[key], int(round(c["t"] * FPS)), c["hand"], worlds[key], sizes[v])  # a left-hander's backswing side mirrors
+    k = classify(pose, int(round(c["t"] * FPS)), c["hand"], world, sz)  # a left-hander's backswing side mirrors
     return prefill(k["kind"], k["conf"])
 
 
-poses, worlds, sizes = {}, {}, {}
-C = []
-for vi, v in enumerate(V):
-    ks = [k for k in T[v] if names[(vi + 1, k)] != "x"]
-    if not ks: continue
-    Ps = {k: np.load(track_file(Wd / v, "pose", k)).astype(float) for k in ks}; prof = {k: hand(names[(vi + 1, k)]) for k in ks}
-    wh = np.array(size(Wd / v / "proxy.mp4"), float) / 540; E = np.load(Wd / v / "events.npy")
+def active_tracks(v, vn):
+    return [k for k in T[v] if names[(vn, k)] != "x"]
+
+
+def load_poses(directory, ks):
+    return {k: np.load(track_file(directory, "pose", k)) for k in ks}
+
+
+def video_candidates(v, vn):
+    ks = active_tracks(v, vn)
+    if not ks:
+        return []
+    directory = Wd / v
+    Ps = {k: np.load(track_file(directory, "pose", k)).astype(float) for k in ks}
+    prof = {k: hand(names[(vn, k)]) for k in ks}
+    sz = size(directory / "proxy.mp4")
+    wh = np.array(sz, float) / 540; E = np.load(directory / "events.npy")
     nframes = len(next(iter(Ps.values())))
     skipped = edge_skipped(E, nframes)
     if skipped:
-        print(f"影片 {vi + 1}：頭 {HEAD / FPS:g} 秒／尾 {TAIL / FPS:g} 秒內有 {skipped} 個擊球沒算（影片太靠近邊界"
+        print(f"影片 {vn}：頭 {HEAD / FPS:g} 秒／尾 {TAIL / FPS:g} 秒內有 {skipped} 個擊球沒算（影片太靠近邊界"
               + ("，影片太短" if nframes < HEAD + TAIL else "") + "）", file=sys.stderr)
-    Hd = wrist_hands(Ps, prof, E, wh, size(Wd / v / "proxy.mp4"))
+    Hd = wrist_hands(Ps, prof, E, wh, sz)
     M = {k: matched(Ps[k], E, wh, Hd[k]) for k in ks}
+    hits = []
     for t in sorted({t for m in M.values() for t in m}):
         k = who_hit(Ps, Hd, t, wh)  # who hit it, then: is it a stroke for them
         if t not in M[k]: continue
         _, pk, on, sp, arc = M[k][t]
         if sp >= 0.05 and arc >= 0.7:
-            C.append(dict(v=v, vn=vi + 1, t=float(t), arc=float(arc), sp=float(sp), track=k, player=names[(vi + 1, k)], hand=prof[k]))  # profile hand only: a guessed hand must not pre-fill FH/BH (a wrong guess mirrors them)
-for c in C:
-    c["prefill"] = guess(c)
-save(Wd / "cands.json", C)
+            hits.append(dict(v=v, vn=vn, t=float(t), arc=float(arc), sp=float(sp), track=k, player=names[(vn, k)], hand=prof[k]))  # profile hand only: a guessed hand must not pre-fill FH/BH (a wrong guess mirrors them)
+    worlds = {}
+    for c in hits:
+        k = c["track"]
+        if c["hand"] and k not in worlds:
+            wp = track_file(directory, "pose_world", k)
+            worlds[k] = np.load(wp) if wp.exists() else None
+        c["prefill"] = guess(c, Ps[k], worlds.get(k), sz)
+    return hits
 
-for old in Wd.glob("sheet*.jpg"):
-    try: unlink(old)
-    except PermissionError: print(f"warning: cannot delete {old} (open in another program?), left it")
-caps, failed = {}, []  # failed: sheets that could not be written; the run still ends non-zero
-for c in C:
-    for k2 in T[c["v"]]:
-        if names[(c["vn"], k2)] != "x" and (c["v"], k2) not in poses: poses[(c["v"], k2)] = np.load(track_file(Wd / c["v"], "pose", k2))
-if LEGACY:
-    for k in range(0, len(C), PER_SHEET):
-        rows = []
-        for i, c in enumerate(C[k:k + PER_SHEET]):
-            v = c["v"]; ks = [k2 for k2 in T[v] if names[(c["vn"], k2)] != "x"]
-            if v not in caps: caps[v] = cv2.VideoCapture(str(Wd / v / "proxy.mp4"))
+
+def indexed_videos(candidates):
+    return groupby(enumerate(candidates), key=lambda item: item[1]["vn"])
+
+
+def legacy_rows(vn, hits):
+    v = V[vn - 1]; ks = active_tracks(v, vn)
+    Ps = list(load_poses(Wd / v, ks).values())
+    cap = cv2.VideoCapture(str(Wd / v / "proxy.mp4"))
+    try:
+        for i, c in hits:
             f = int(round(c["t"] * 60))
-            labs = [f"{k + i} v{c['vn']} {int(c['t'] // 60)}:{c['t'] % 60:04.1f}" + (f" @{c['player']}" if multi else "")] + [f"{o:+d}" for o in OFF[1:]]
-            row = np.hstack([tile(caps[v], [poses[(v, k2)] for k2 in ks], f + o, l, ks.index(c["track"])) for o, l in zip(OFF, labs)]); row[:, -3:] = (0, 0, 255)
-            rows.append(row)
+            labs = [f"{i} v{c['vn']} {int(c['t'] // 60)}:{c['t'] % 60:04.1f}" + (f" @{c['player']}" if multi else "")] + [f"{o:+d}" for o in OFF[1:]]
+            row = np.hstack([tile(cap, Ps, f + o, l, ks.index(c["track"])) for o, l in zip(OFF, labs)]); row[:, -3:] = (0, 0, 255)
+            yield i, row
+    finally:
+        cap.release()
+
+
+def legacy_sheets(candidates):
+    rows, failed = [], []
+
+    def write_page(index):
         if len(rows) % 2: rows.append(np.zeros_like(rows[0]))
         sheet_im = np.vstack([np.hstack(rows[i:i + 2]) for i in range(0, len(rows), 2)])
-        if not imwrite(Wd / f"sheet{k // PER_SHEET}.jpg", sheet_im, [cv2.IMWRITE_JPEG_QUALITY, 80]): failed.append(f"sheet{k // PER_SHEET}.jpg")
-else:
-    srcs, low = {}, set()
-    for v in dict.fromkeys(c["v"] for c in C):  # original video = the file whose stem is v (a glob "v.*" would also match "v.x.mov"); not openable (codec) -> proxy
-        src = next((p for p in sorted((ROOT / "videos" / s).iterdir()) if p.stem == v and p.suffix.lower() in (".mov", ".mp4", ".m4v") and readable(p)), None)
-        if src is None: low.add(v)
-        srcs[v] = src or Wd / v / "proxy.mp4"
-    for i, c in enumerate(C):  # each candidate decodes only ~0.9 s of its video
-        v = c["v"]; ks = [k2 for k2 in T[v] if names[(c["vn"], k2)] != "x"]; src = srcs[v]
-        im = sheet(c, i, [poses[(v, k2)] for k2 in ks], ks.index(c["track"]), src, v in low, padded=(Wd / v / "proxy_filter.txt").is_file())
-        if not imwrite(Wd / f"sheet{i}.jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85]): failed.append(f"sheet{i}.jpg")
+        path = Wd / f"sheet{index}.jpg"
+        if write_sheet(path, sheet_im, 80) is None: failed.append(path.name)
+        rows.clear()
+
+    for vn, hits in indexed_videos(candidates):
+        for i, row in legacy_rows(vn, hits):
+            rows.append(row)
+            if len(rows) == PER_SHEET:
+                write_page(i // PER_SHEET)
+    if rows:
+        write_page(i // PER_SHEET)
+    return failed
+
+
+def cached_sheets(candidates):
+    cache_path = Wd / "candidate_sheets.json"
+    try:
+        cached = read_cache(cache_path)
+    except OSError as err:
+        print(f"warning: could not read {cache_path}: {err}", file=sys.stderr)
+        cached = {}
+    rendered, failed, low = {}, [], set()
+    version = fingerprint([FPS, cv2.__version__, cv2.getBuildInformation(), cv2.getCPUFeaturesLine(), np.__version__,
+                           [file_sha256(TOOLS / p) for p in ("candidates.py", "crop.py", "proxy.py", "platform_util.py")]])
+    by_stem = {}
+    if candidates:
+        for p in sorted((ROOT / "videos" / s).iterdir()):
+            if p.suffix.lower() in (".mov", ".mp4", ".m4v"):
+                by_stem.setdefault(p.stem, []).append(p)
+    def render_video(vn, hits):
+        v = V[vn - 1]; directory = Wd / v
+        ks = active_tracks(v, vn)
+        poses = load_poses(directory, ks)
+        Ps = list(poses.values())
+        originals = by_stem.get(v, ())
+        src, backend = next(((p, backend) for p in originals if (backend := video_backend(p, check_frame=True))), (None, None))
+        is_low = src is None
+        if is_low:
+            low.add(v)
+            src = directory / "proxy.mp4"
+            backend = video_backend(src)
+        padding = directory / "proxy_filter.txt"
+        padded = padding.is_file()
+        pose_hashes = []
+        for k, P in poses.items():
+            pose_hashes.append((k, P.shape, P.dtype.str, hashlib.sha256(np.ascontiguousarray(P)).hexdigest()))
+        input_sha = fingerprint([file_sha256(src), backend, is_low, file_sha256(padding) if padded else None, pose_hashes])
+        for i, c in hits:  # each candidate decodes only ~0.9 s of its video
+            path = Wd / f"sheet{i}.jpg"
+            key = fingerprint([version, input_sha, i, c])
+            entry = cached.get(str(i))
+            if isinstance(entry, list) and len(entry) == 2 and entry[0] == key and not path.is_symlink():
+                try:
+                    if file_sha256(path) == entry[1]:
+                        rendered[str(i)] = entry
+                        continue
+                except OSError:
+                    pass  # An unreadable JPEG needs to be rendered again.
+            im, complete = sheet(c, i, Ps, ks.index(c["track"]), src, is_low, padded=padded)
+            sha = write_sheet(path, im, 85)
+            if sha is None:
+                failed.append(path.name)
+            elif complete:
+                rendered[str(i)] = [key, sha]
+
+    for vn, hits in indexed_videos(candidates):
+        render_video(vn, hits)
+    if rendered != cached:
+        try:
+            write_cache(cache_path, rendered)
+        except OSError as err:
+            print(f"warning: could not write {cache_path}: {err}", file=sys.stderr)
     if low: print("no original video for", sorted(low), "- sheets from proxy.mp4 only (about half the resolution, the ball is small)")
+    return failed
+
+
+C = [c for vn, v in enumerate(V, 1) for c in video_candidates(v, vn)]
+cands_path = Wd / "cands.json"
+save(cands_path, C)
+
+failed = legacy_sheets(C) if LEGACY else cached_sheets(C)
+if failed:
+    sys.exit(f"could not write {len(failed)} sheet(s) in {Wd}: {failed[:5]}. "
+             "Any existing labels.txt was kept. Fix the sheet write errors and re-run before labelling.")
+sheet_count = (len(C) + PER_SHEET - 1) // PER_SHEET if LEGACY else len(C)
 
 lab = Wd / "labels.txt"
 if lab.exists():
     old = next((l.split()[2] for l in read_text(lab).splitlines() if l.startswith("# cands ") and len(l.split()) > 2), None)
-    print("labels.txt exists, left untouched" + ("" if old in (None, cands_fp(Wd / "cands.json")) else
+    print("labels.txt exists, left untouched" + ("" if old in (None, cands_fp(cands_path)) else
           ". WARNING: it was written for other candidates, its lines now point at other hits; assemble.py will refuse it. Move it aside and re-run to get a fresh one"))
 else:
     G = [c["prefill"] for c in C]
     write_text(lab, "# idx kind drill [@player]   kind: FH BH SV OH, or x = not a player / not a hit (keep a line only if the sheet shows the ball on the strings or leaving them; else x + why: dropped in-hand shadow follow-through pickup no-swing). A kind already filled in is a guess about the swing, NOT proof of contact; fill each ? from its sheet, never in bulk."
                    "  drill: feed rally high unsure (SV takes none). @player: who hit it (prefilled from players.txt, change it if the crop shows someone else). Anything after is a comment\n"
-                   + f"# cands {cands_fp(Wd / 'cands.json')}   (which candidates these lines belong to; leave it)\n"
+                   + f"# cands {cands_fp(cands_path)}   (which candidates these lines belong to; leave it)\n"
                    + "".join(f"{i} {g} ?{' @' + c['player'] if multi else ''}\n" for i, (g, c) in enumerate(zip(G, C))))
     print("auto kind pre-filled for", sum(g != "?" for g in G), "of", len(G))
-print(len(C), "candidates,", (len(C) + PER_SHEET - 1) // PER_SHEET if LEGACY else len(C), "sheets in", Wd)
-if failed: sys.exit(f"could not write {len(failed)} sheet(s) in {Wd}: {failed[:5]}")
+print(len(C), "candidates,", sheet_count, "sheets in", Wd)
+
+expected = {f"sheet{i}.jpg" for i in range(sheet_count)}
+for old in Wd.glob("sheet*.jpg"):
+    if old.name not in expected and re.fullmatch(r"sheet[0-9]+\.jpg", old.name) and (old.is_file() or old.is_symlink()):
+        try: unlink(old)
+        except PermissionError: print(f"warning: cannot delete {old} (open in another program?), left it")

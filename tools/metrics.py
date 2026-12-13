@@ -1,5 +1,8 @@
 """Per-stroke body metrics. Two entry points share one definition:
 measure_full() on a whole-video pose.npy (33 landmarks), measure_clip() on the 150-frame web clip (KEEP landmarks)."""
+from bisect import bisect_left
+from collections import defaultdict
+
 import numpy as np
 import warnings; warnings.filterwarnings("ignore")
 from common import PORTRAIT, FPS
@@ -54,6 +57,22 @@ PREV_GAP = 3  # frames after the previous hit that still belong to it (contact f
 PREP_MAX = 90  # frames (1.5 s, the web clip before contact): how far a backswing end on the window's first frame is followed back
 
 
+def index_hit_times(hits):
+    times = defaultdict(list)
+    for video, player, t in hits:
+        times[video, player].append(t)
+    for ts in times.values():
+        ts.sort()
+    return times
+
+
+def previous_hit(times, video, player, t):
+    """Last hit strictly before t - 1 µs, excluding duplicate contacts."""
+    ts = times.get((video, player), ())
+    i = bisect_left(ts, t - 1e-6)
+    return ts[i - 1] if i else None
+
+
 def _swing_dir(xy, J, c):
     """+1 / -1: image-x direction of the forward swing (hitting wrist, 0.33 s before contact -> contact). Medians, not the
     last few frames: the wrist already wraps back in the follow-through when the contact frame is a few frames late."""
@@ -72,7 +91,14 @@ def _swing_vec(W, J, c):
 
 
 def _rmed(a, h):
-    """Rolling median over +-h samples (edges shrink); NaN where the whole window is NaN."""
+    """Rolling median over +-h samples (edges shrink); NaN where no sample is finite."""
+    a = np.asarray(a)
+    width = 2 * h + 1
+    if h >= 0 and a.dtype == np.float64 and len(a) >= width and np.isfinite(a).all():
+        windows = np.lib.stride_tricks.sliding_window_view(a, width)
+        first = [np.median(a[:i + h + 1]) for i in range(h)]
+        last = [np.median(a[i - h:]) for i in range(len(a) - h, len(a))]
+        return np.concatenate((first, np.median(windows, axis=1), last))
     return np.array([np.nanmedian(a[max(0, i - h):i + h + 1]) if np.isfinite(a[max(0, i - h):i + h + 1]).any() else np.nan for i in range(len(a))])
 
 
@@ -82,7 +108,7 @@ def _prep(P, J, c, u, prev=None):
     prev: frame of the same player's previous hit in this array, if any; nothing at or before prev + PREV_GAP is searched.
     truncated = the wrist is still furthest back at the search limit (c - PREP_MAX or the clip start), so the time is a lower bound."""
     if c < 6: return None  # no frames before c-3
-    o = max(0, c - PREP_MAX - 2)  # smooth only the frames used (+2 margin for the median): P can be a whole video, and _rmed is a per-frame python loop
+    o = max(0, c - PREP_MAX - 2)  # smooth only the frames used (+2 margin for the median)
     rel = P[o:c, J['rw']] - (P[o:c, J['lh']] + P[o:c, J['rh']]) / 2
     back = np.full(len(P), np.nan); back[o:c] = _rmed(rel[:, 0] * u if np.isscalar(u) else rel @ u, 2)
     lim = max(0, c - PREP_MAX); lo = lim if prev is None else max(lim, prev + PREV_GAP)
@@ -261,13 +287,21 @@ def pose_flags(xy, J, c):
     return dict(pose_jump=bool(hit), pose_jump_joints=hit, pose_jump_max=round(float(np.nanmax(m)), 2), lr_swap=None if sw == [None, None] else any(sw))
 
 
-def measure_full(P, t, size, Wd=None, hand="R", prev_t=None):
+def measure_full(P, t, size, Wd=None, hand="R", prev_t=None, *, dtype=None):
     """P: pose.npy (frames,33,3). t: contact time in seconds. size: proxy (w, h). Adds an automatic stroke kind (tools/kind.py): auto_kind FH/BH/SV/OH or '?', with kind_conf 0-1.
-    hand "L": kind.classify mirrors its racket-side test. prev_t: the same player's previous hit in this video (s), bounds the prep search."""
+    hand "L": kind.classify mirrors its racket-side test. prev_t: the same player's previous hit in this video (s), bounds the prep search.
+    dtype applies to the measurement window only, so assemble can use its usual double precision on mapped inputs."""
     if Wd is not None and len(Wd) != len(P): Wd = None  # pose_world from another run: frames do not line up, use 2D only
-    xy = P[:, :, :2] * _scale(size); f = int(round(t * 60)); k = classify(P, f, hand, Wd, size or PORTRAIT)
-    return dict(f=f, auto_kind=k["kind"], kind_conf=k["conf"], **_core(xy, P[:, :, 2], f, FULL, Wd, hand, None if prev_t is None else int(round(prev_t * 60))),
-                **pose_flags(xy, FULL, f))
+    f = int(round(t * FPS))
+    k = classify(P, f, hand, Wd, size or PORTRAIT)
+    # _prep needs two extra frames for its median, and kinematics and pose_flags read through f + 60.
+    a, b = max(0, f - PREP_MAX - 2), f + 61
+    P = np.asarray(P[a:b], dtype=dtype)
+    xy = P[:, :, :2] * _scale(size)
+    world = np.asarray(Wd[a:b], dtype=dtype) if Wd is not None else None
+    prev = None if prev_t is None else int(round(prev_t * FPS)) - a
+    return dict(f=f, auto_kind=k["kind"], kind_conf=k["conf"], **_core(xy, P[:, :, 2], f - a, FULL, world, hand, prev),
+                **pose_flags(xy, FULL, f - a))
 
 
 def measure_clip(frames, c, size=None, world=None, hand="R", prev=None):
@@ -322,7 +356,7 @@ GUESS_HI = 0.05     # torso lengths; 95th-percentile wrist height difference bel
 def hand_gate(poses, size=None, times=None):
     """guess_hand plus a second cue: the racket wrist goes higher above the shoulder line while swinging (follow-through,
     serve). Speed alone picked the wrong hand with ratios up to 2.28 (one-hand backhand video, THETIS p7/p10), so both cues
-    must agree. Returns (hand, ratio, None) or (None, ratio, why) when unsure."""
+    must agree. Poses must be re-iterable for the two cues. Returns (hand, ratio, None) or (None, ratio, why) when unsure."""
     g, ratio = guess_hand(poses, size, times)
     if g is None: return None, None, "too little sharp video"
     if ratio < GUESS_RATIO: return None, ratio, f"wrist speed ratio {ratio} < {GUESS_RATIO}"

@@ -1,19 +1,58 @@
 """Sparse depth evidence for near-only mode. See docs/research/auto-doubles.md."""
 from contextlib import ExitStack
+from hashlib import sha256
+from importlib.metadata import PackageNotFoundError, version
+import json
+from pathlib import Path
+import platform
+import sys
+
+
+def _file_states(paths):
+    stats = [p.stat() for p in paths]
+    return [(s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stats]
+
+
+def _cache_key(fingerprint, near):
+    return sha256(fingerprint + bytes([near])).hexdigest()
 
 
 def detect_doubles(proxy, poses, model):
     """Look for a much smaller, higher-standing player alongside the nearest tracked player."""
     import numpy as np
-    from common import FPS
-    from pose_full import crop_to_full, hip_torso, real
+    from common import FPS, file_sha256, read_cache, write_cache
+    from pose_full import METHOD, crop_to_full, hip_torso, real
 
+    proxy = Path(proxy)
+    poses = tuple(map(Path, poses))
+    tools = Path(__file__).resolve().parent
+    paths = [proxy, *poses, Path(model), *(tools / p for p in ("doubles.py", "pose_full.py", "proxy.py", "common.py"))]
+    try:
+        states = _file_states(paths)
+    except OSError:
+        states = None
     tracks = [np.load(p, mmap_mode="r") for p in poses]
     frames = len(tracks[0])
     if frames < 10 * FPS:
         return False
 
     import cv2
+
+    cache = proxy.with_name("doubles_cache.json")
+    fingerprint = None
+    if states is not None and all(len(track) == frames for track in tracks):
+        try:
+            environment = [sys.version, platform.system(), platform.machine(), platform.release(), np.__version__,
+                           cv2.__version__, cv2.getBuildInformation(), cv2.getCPUFeaturesLine(), version("mediapipe")]
+            inputs = [file_sha256(path) for path in paths]
+            if _file_states(paths) == states:
+                fingerprint = json.dumps([METHOD, FPS, environment, inputs]).encode("utf-8")
+                cached = read_cache(cache)
+                near = cached.get("near")
+                if type(near) is bool and cached.get("key") == _cache_key(fingerprint, near):
+                    return near
+        except (OSError, PackageNotFoundError):
+            pass  # The optional cache must not mask the classifier's original result or error.
 
     with ExitStack() as stack:
         cap = cv2.VideoCapture(str(proxy))
@@ -47,9 +86,11 @@ def detect_doubles(proxy, poses, model):
         starts = sorted({*range(0, w - side, side // 2), w - side})
         votes = []
         for frame, hip_y, torso, foot in samples:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+            if not cap.set(cv2.CAP_PROP_POS_FRAMES, frame):
+                fingerprint = None
             ok, img = cap.read()
             if not ok:
+                fingerprint = None
                 continue
             y = int(np.clip(round(hip_y * h - 0.42 * side), 0, h - side))
             for x in starts:
@@ -69,4 +110,11 @@ def detect_doubles(proxy, poses, model):
                     votes.append(frame)
                     break
         # shortcut: projected depth is a proxy for a partner behind the net. Validate more camera angles before widening the gate.
-        return len(votes) >= 5 and len(votes) * 4 >= len(samples) and len({frame * 3 // frames for frame in votes}) >= 2
+        near = len(votes) >= 5 and len(votes) * 4 >= len(samples) and len({frame * 3 // frames for frame in votes}) >= 2
+    if fingerprint is not None:
+        try:
+            if _file_states(paths) == states:
+                write_cache(cache, {"key": _cache_key(fingerprint, near), "near": near})
+        except OSError:
+            pass  # A failed cache write is retried on the next run.
+    return near

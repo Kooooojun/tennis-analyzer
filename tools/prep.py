@@ -1,4 +1,4 @@
-# usage: python tools/prep.py <session> [people] [near]   e.g. python tools/prep.py 2026-11-05   (people = max people to track, default 2;
+# usage: python tools/prep.py <session> [people] [near] [--parallel]   (people = max people to track, default 2;
 # near = doubles where only the near player is analysed: events.py also keeps weak-band sounds as loud as their hits, see events.py)
 # For every video in videos/<session>/: 60fps proxy (540x960 portrait, 960x540 landscape), high-passed audio, pose (one file per tracked person), hit sounds, ball track, hit events (sound and pose, or pose and ball;
 # the per-video sound lag in lag.txt, events.py's log in events.log).
@@ -6,12 +6,16 @@
 # Re-running skips finished steps, so it is safe to resume after an interruption; a step re-runs when its output is missing or an input is newer.
 # Every ffmpeg output is written to <name>.part first and renamed, so a killed run never leaves a half file that looks finished.
 import json, math, os, subprocess, sys, tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
+from threading import Lock
 
 R = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(R / "tools"))  # run with -I: the script's folder is not on sys.path
-from platform_util import h264_args, need_ffmpeg, replace, stale, unlink, utf8_stdout, venv_python, write_text
+from platform_util import h264_args, need_ffmpeg, replace, stale, unlink, utf8_stdout, venv_python, write_changed, write_text
 from proxy import layout, video_filter, needs_padding
 from doubles import detect_doubles
 
@@ -21,7 +25,7 @@ CPU_S_PER_FRAME = 1.1  # ball.py on CPU: 1.0-1.2 s/frame measured on 2-4 vCPU CI
 
 
 def usage():
-    sys.exit("usage: python tools/prep.py <session> [people] [near]  (folder under videos/)")
+    sys.exit("usage: python tools/prep.py <session> [people] [near] [--parallel]  (folder under videos/)")
 
 
 def run(cmd, log=None, out=None):
@@ -133,6 +137,9 @@ def ball_note(pw, ph, frames):
 
 def main(argv):
     if not argv or argv[0] in ("", ".") or ".." in argv[0] or "/" in argv[0] or "\\" in argv[0]: usage()
+    parallel = len(argv) > 1 and argv[-1] == "--parallel"
+    if parallel:
+        argv = argv[:-1]
     S = argv[0]
     try:
         N = int(argv[1]) if len(argv) > 1 else 2
@@ -151,7 +158,8 @@ def main(argv):
     if not vids: sys.exit(f"no videos in videos/{S}")
     names = [v.stem for v in vids]
     folded = [n.casefold() for n in names]  # work/<S>/A and work/<S>/a are one folder on macOS and Windows
-    dup = sorted({n for n, f in zip(names, folded) if folded.count(f) > 1})
+    counts = Counter(folded)
+    dup = sorted({n for n, f in zip(names, folded) if counts[f] > 1})
     if dup: sys.exit(f"same name, different extension in videos/{S}: {', '.join(dup)} (rename one)")
     W = R / "work" / S
     longest = max(len(str(W / n / f"pose_world_t{max(N - 1, 1)}.npy.part")) for n in names)
@@ -159,11 +167,14 @@ def main(argv):
         sys.exit(f"output paths would be {longest} characters (Windows limit ~{MAX_PATH}): shorten the session or video names, or clone to a shorter folder such as C:\\dev\\tennis-analyzer")
     info = [probe(V) for V in vids]  # every video readable before any work starts
     enc = h264_args("2500k", 23)
-    for V, n, (w, h, fps) in zip(vids, names, info):
+    ball_lock = Lock()
+
+    def prepare_video(V, n, metadata):
+        w, h, fps = metadata
         D = W / n; D.mkdir(parents=True, exist_ok=True)
         print(f"== {n}", flush=True)
         # the proxy below is always 60 fps (duplicated frames for a 30 fps source); pose runs at the source rate and is interpolated
-        if fps: write_text(D / "src_fps.txt", f"{fps}\n")
+        if fps: write_changed(D / "src_fps.txt", f"{fps}\n")
         else: delete(D / "src_fps.txt")  # unreadable: no stale value from an earlier video
         if fps and fps < 50: print(f"警告：{n} 來源 {fps} fps，proxy 會補成 60 fps（重複影格；姿態用原始 fps 跑再內插），速度類數字（手速、準備時間）沒驗證過", file=sys.stderr)
         pw, ph, *_ = layout(w, h)
@@ -214,7 +225,7 @@ def main(argv):
             except (Exception, SystemExit) as e:  # a side record must never cost the pose run that just finished (ffprobe or package metadata failing)
                 print(f"警告：{n} 沒寫 versions.txt（{e}）；頁面會寫「未記錄」", file=sys.stderr)
         elif not pt.is_file(): print("舊 work 目錄沒有人數紀錄，沿用現有姿態；要重跑請刪 pose.npy", file=sys.stderr)
-        write_text(pt, f"{N}\n"); write_text(pm, f"{POSE_METHOD}\n")
+        write_changed(pt, f"{N}\n"); write_changed(pm, f"{POSE_METHOD}\n")
         missing_world = [p.name for p in sorted(D.glob("pose*.npy"))
                          if (p == pose or (p.stem.startswith("pose_t") and p.stem[6:].isdigit()))
                          and not p.with_name(p.name.replace("pose", "pose_world", 1)).is_file()]
@@ -251,7 +262,8 @@ def main(argv):
             ball_note(pw, ph, frames)
             with tempfile.TemporaryDirectory(prefix="ball_windows_") as tmp:
                 wp = Path(tmp) / "windows.npy"; np.save(wp, windows)
-                py("ball.py", D / "proxy.mp4", D / "ball.npy", "--windows", wp, out=D / "ball.log")
+                with ball_lock:
+                    py("ball.py", D / "proxy.mp4", D / "ball.npy", "--windows", wp, out=D / "ball.log")
         marker = D / "near_only.txt"
         override = near_override(marker)
         if force_near and override is not True:
@@ -267,7 +279,17 @@ def main(argv):
             delete(D / "events.npy")
         if old_silent or stale(D / "events.npy", sounds, ball, *poses):
             py("events.py", sounds, ball, pose, D / "events.npy", *(["--near"] if auto_near else []), out=event_log)
-    write_text(W / "videos.json", json.dumps(names) + "\n")
+
+    jobs = zip(vids, names, info)
+    if parallel and len(vids) > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            while batch := list(islice(jobs, 2)):
+                for completed in as_completed(pool.submit(prepare_video, *job) for job in batch):
+                    completed.result()
+    else:
+        for job in jobs:
+            prepare_video(*job)
+    write_changed(W / "videos.json", json.dumps(names) + "\n")
     print(f"ready: {len(names)} videos -> work/{S}")
 
 

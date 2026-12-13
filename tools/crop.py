@@ -1,4 +1,5 @@
 """Crop geometry for the labelling sheets (candidates.py). Pure: pixel coordinates in, boxes / images out."""
+import cv2
 import numpy as np
 
 
@@ -35,4 +36,4 @@ _LUT = np.clip(255 * (np.arange(256) / 255) ** 0.6, 0, 255).astype(np.uint8)  # 
 
 
 def brighten(im):
-    return _LUT[im]
+    return cv2.LUT(im, _LUT)

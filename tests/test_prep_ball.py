@@ -1,5 +1,5 @@
 """執行：.venv/bin/python tests/test_prep_ball.py"""
-import contextlib, io, os, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
@@ -10,6 +10,77 @@ from pose_full import METHOD
 
 
 class CacheTests(unittest.TestCase):
+    def test_parallel_prep_keeps_order_and_stops_after_failed_batch(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / "videos" / "sample"
+                source.mkdir(parents=True)
+                for name in ("d", "B", "c", "A"):
+                    (source / f"{name}.mp4").touch()
+                manifest = root / "work" / "sample" / "videos.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text('["before"]\n', encoding="utf-8")
+                start = threading.Barrier(2, timeout=3)
+                checked, processed = [], set()
+
+                def probe(path):
+                    checked.append(path.stem)
+                    return 1920, 1080, 60
+
+                def py(script, sounds, *_args, **_kwargs):
+                    self.assertEqual(script, "events.py")
+                    self.assertEqual(checked, ["A", "B", "c", "d"])
+                    name = sounds.parent.name
+                    processed.add(name)
+                    start.wait()
+                    if fails and name == "B":
+                        raise SystemExit(17)
+
+                with patch.object(prep, "R", root), patch.object(prep, "need_ffmpeg"), \
+                     patch.object(prep, "probe", side_effect=probe), patch.object(prep, "h264_args", return_value=[]), \
+                     patch.object(prep, "stale", side_effect=lambda p, *a: p.name == "events.npy"), \
+                     patch.object(prep, "py", side_effect=py), contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    if fails:
+                        with self.assertRaises(SystemExit) as error:
+                            prep.main(["sample", "2", "--parallel"])
+                        self.assertEqual(error.exception.code, 17)
+                    else:
+                        prep.main(["sample", "2", "near", "--parallel"])
+                self.assertEqual(processed, {"A", "B"} if fails else {"A", "B", "c", "d"})
+                self.assertEqual(json.loads(manifest.read_text(encoding="utf-8")), ["before"] if fails else ["A", "B", "c", "d"])
+
+    def test_duplicate_preflight_scales_with_video_count(self):
+        comparisons = 0
+
+        class CountedName(str):
+            __hash__ = str.__hash__
+
+            def casefold(self):
+                return CountedName(super().casefold())
+
+            def __eq__(self, other):
+                nonlocal comparisons
+                comparisons += 1
+                return super().__eq__(other)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "videos" / "sample"
+            source.mkdir(parents=True)
+            for i in range(300):
+                (source / f"clip{i}.mp4").touch()
+            (source / "CLIP12.MOV").touch()
+            stem = Path.stem.fget
+            with patch.object(prep, "R", root), patch.object(prep, "need_ffmpeg"), \
+                 patch.object(prep, "probe") as probe, patch.object(Path, "stem", property(lambda p: CountedName(stem(p)))):
+                with self.assertRaisesRegex(SystemExit, "same name, different extension in videos/sample: CLIP12, clip12"):
+                    prep.main(["sample"])
+            probe.assert_not_called()
+            self.assertFalse((root / "work").exists())
+            self.assertLess(comparisons, 4 * 301)
+
     def test_cpu_note_uses_selected_batches(self):
         err = io.StringIO()
         with patch.object(prep, "gpu", return_value=False), contextlib.redirect_stderr(err):

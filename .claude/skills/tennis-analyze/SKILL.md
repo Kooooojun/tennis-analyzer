@@ -19,10 +19,12 @@ Reply to the user in the language they write in. The page and reel text are Trad
 ## 1. Prepare
 
 ```
-python tools/run.py prep.py <s> [people] [near]
+python tools/run.py prep.py <s> [people] [near] [--parallel]
 ```
 
 `people` 是追蹤人數（預設 2，可用 1–4）。每支影片會在 `work/<s>/<video>/` 產生 proxy、音訊、每人的姿態、擊球聲、球軌（`ball.npy`，RacketVision）及事件（`events.npy`，聲音經任一人的手速確認，再由球軌估計聲音延遲並扣掉；延遲存在 `lag.txt`，log 在 `events.log`）；`videos.json` 固定影片順序。姿態單人約即時，多人約半速。
+
+有多支影片才選用 `--parallel`，最多兩支同時前處理，球推論一次只跑一支。並行會增加 CPU 和記憶體用量。重跑會沿用通過檢查的近端自動判斷，快取檔名與重建方式見 [README](../../../README.md#重跑與快取)。
 
 預設由 `prep.py` 逐支判斷是否為有遠端教練的雙人對打，符合才開「只留近端」。這沿用既有事件規則，多收音量夠大且手腕有揮、但寬頻聲不足的擊球。開關切換只重算事件。
 
@@ -53,6 +55,7 @@ python tools/run.py candidates.py <s>
 
 This writes one sheet per candidate, `work/<s>/sheet<idx>.jpg` (1500×1000): 12 wide crops of the hitter around the estimated contact (−12, −9, −6, −3, −2, −1, 0, +1, +2, +3, +6, +9 frames at 60 fps, brightened, cut from the original video in `videos/<s>/`), and under them the whole frame at −45, −20 and 0. Frame 0 (red border, labelled `est. contact (sound-lag)`) is the hit sound moved back by this video's sound lag (`work/<s>/<video>/lag.txt`), not the raw sound. Sessions without the original video get crops from `proxy.mp4` and say "proxy resolution only" (the ball is about half as big). `--legacy` (`tools/candidates.py <s> --legacy`) writes the old small sheets (24 candidates each, 5 square crops) instead. Read every sheet, in batches of about 10: read 10 sheets, write those 10 lines into labels.txt, then the next 10 (one sheet per candidate, so 100 candidates are 100 images; a batch keeps what you saw next to what you write). Fill `work/<s>/labels.txt`, one line per idx, in the form `idx kind drill [comment]`:
 
+- Review reused sheets too. If the script flags stale labels, move `labels.txt` aside and rerun `candidates.py` for a fresh template. Check each label you carry over against its current sheet.
 - **Keep a line only when you see the ball touch the racket** on that sheet: the ball on the strings, or just leaving them with its direction changed (it was coming in, now it goes back out). A hit sound plus a swinging arm is not proof: bounces, a ball dropped from the hand that falls past the racket, a swing while the ball is still in the other hand, shadow swings, the follow-through of the previous hit and picking a ball up all make a candidate. When you cannot see contact, write `x` and the reason as the comment: `x dropped` (ball fell past, untouched), `x in-hand` (ball still in the free hand during the swing), `x shadow` (swing with no ball near), `x follow-through` (end of the previous stroke), `x pickup` (picking up a ball, walking), `x no-swing`. A ball hidden behind the body at contact is not contact: look at the frames after it (+3 … +9) for the ball leaving the racket.
 - 複核完整動作後能定位真接觸就用 `refine.json` 的 `off` 修正；已確認擊球卻因畫外或遮擋無法定位接觸格，才在 `set` 標 `contact_untrusted: true` 並重跑 refine 與 score，假擊球仍標 `x`／`drop`。
 - A kind already filled in only means the backswing looked like that stroke (`kind_conf` ≥ `PREFILL_MIN` in tools/kind.py). It is **not** evidence that the ball was hit: check contact on every line, prefilled or not. Fill every `?` yourself from its sheet; never replace them in bulk (`sed`, an editor's replace-all). `assemble.py` warns when there are 10 or more lines and under 3% of them are `x` (ignore it if every line really is a hit, e.g. a clean feeding drill).
@@ -81,7 +84,12 @@ It validates labels.txt and lists the candidates where its automatic kind (`auto
 ## 3. Clips and contact frames (judgment)
 
 ```
-python tools/run.py export_session.py <s>
+python tools/run.py export_session.py <s> --summary
+```
+
+Raw stroke numbers run from 1 through the clip count in the summary (#1 is `clips/s00.mp4`). For raw stroke #n, extract only the fields you need, such as `vn` (video number) and `t` (seconds), from index `n - 1` of `work/<s>/strokes_all.json` before passing them to the model. Omit `--summary` for the detailed listing.
+
+```
 python tools/run.py strip.py <s> raw 1,2,3,...      # -> work/<s>/strip.jpg, frames -8..+4 around contact
 python tools/run.py strip.py <s> raw 1,12,24,... --stages   # -> work/<s>/stages.jpg, the four-stage skeleton check (clip frames)
 ```
@@ -96,7 +104,7 @@ Contact times already have each video's sound lag taken out: prep measures it fr
 
 `default_off` moves every stroke of the session, so leave it at 0 (or out). Set it only when the strips show the same offset across the whole session; the lag differs per video, so fix single strokes with `off`.
 
-Numbers are raw stroke numbers (the numbers export printed). Use `drop` for false strokes you only notice now. Use `set` for relabels.
+Numbers are the raw stroke numbers used for the strips above. Use `drop` for false strokes you only notice now. Use `set` for relabels.
 
 ```
 python tools/run.py refine.py <s>
@@ -185,8 +193,10 @@ Then score the session and update the long-term trend:
 
 ```
 python tools/run.py score.py <s>    # -> scores.json, one 1–10 per player and kind (FH/BH)
-python tools/run.py trend.py        # -> web/sessions/trend.json, flags 缺點改善 / 優點退步 vs earlier same-camera sessions
+python tools/run.py trend.py --summary    # -> web/sessions/trend.json
 ```
+
+`--summary` prints the latest row per player and stroke kind, plus flags and warnings. For cross-session evidence, pass only the relevant `player`/`kind` trend from `web/sessions/trend.json` or the needed fields from an individual session's `scores.json` to the model. Omit `--summary` for the full history.
 
 After writing or editing `notes.json` and running score.py, always run the check. If it fails, fix the finding (the number or the cite), never loosen the check:
 
@@ -196,7 +206,7 @@ python tools/run.py check_findings.py <s>    # exit 1 + the failing findings
 
 Anchors, sources, coverage gate and which metrics each camera excludes are in `docs/scoring.md`. Add trend flags to the findings (re-save `notes.json` after running these) only when they compare sessions with the same `camera` text.
 
-寫跨場建議先看 `trend.json`：標題與內文遇「在誤差內」只能描述觀察到的差值及「無法判定進退步」，不得寫成進步、退步、改善或變得更穩。缺少區間／SEM、拍數不足或版本不同時也不下進退步結論；重跑 `score.py` → `trend.py` → `check_findings.py` 核對，失敗就修建議文字。區間要寫明是「同一場內抽樣的誤差，不是跨日重測」。
+寫跨場建議先看 `trend.json`：標題與內文遇「在誤差內」只能描述觀察到的差值及「無法判定進退步」，不得寫成進步、退步、改善或變得更穩。缺少區間／SEM、拍數不足或版本不同時也不下進退步結論；重跑 `score.py` → `trend.py --summary` → `check_findings.py` 核對，失敗就修建議文字。區間要寫明是「同一場內抽樣的誤差，不是跨日重測」。
 
 確定宣稱跨場進步／退步時，必須在每個對應分數的 `metric` 引用明寫 `"change": "up"`／`"change": "down"`，分項一致性另寫 `"stat": "cons"`；不可把方向寫在單拍或原始統計引用。`change` 會無條件核對差值、誤差與方向，不能靠「建議／請」等字跳過。中性觀察與未來練習指令不加 `change`；舊文字僅作保守詞彙核對，不把它當成理解自然語言的保證。
 
@@ -206,6 +216,11 @@ Highlight reel (optional, when asked or when the session has clear examples). Wr
 
 ```
 python tools/run.py highlights.py <s>
+```
+
+Build the site after checking the findings.
+
+```
 python tools/run.py build_site.py
 ```
 

@@ -256,11 +256,11 @@ def shoot_basis(strokes, groups, fps, show_open):
 if __name__ == "__main__":
     from common import session, web, load, save, src_fps
     s = session(); D = web(s); notes = load(D / "notes.json", {})
-    G = score_session(load(D / "strokes.json"), notes.get("showOpen") is True, with_uncertainty=True)
-    save(D / "scores.json", dict(score_version=SCORE_VERSION, session=s, date=notes.get("date", s), camera=notes.get("camera") or "", show_open=notes.get("showOpen") is True, groups=G, checks=check_session(load(D / "strokes.json"))))
+    strokes = load(D / "strokes.json")
+    G = score_session(strokes, notes.get("showOpen") is True, with_uncertainty=True)
+    save(D / "scores.json", dict(score_version=SCORE_VERSION, session=s, date=notes.get("date", s), camera=notes.get("camera") or "", show_open=notes.get("showOpen") is True, groups=G, checks=check_session(strokes)))
     for g in G:
         ms = "  ".join(f"{m} {x['score']}（中位 {x['median']}，{x['n']} 拍，一致 {x['cons']}）" for m, x in g["metrics"].items())
         print(f"{g['player']} {g['kind']} {g['n']} 拍  總分 {g['total']}  技術 {g['form']}  一致性 {g['consistency']}  | {ms}")
-    strokes = load(D / "strokes.json")
     print("\n".join(shoot_basis(strokes, G, src_fps(s), notes.get("showOpen") is True)[0]))
     print("->", D / "scores.json")

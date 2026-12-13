@@ -20,7 +20,7 @@ base = dict(player="me", kind="FH", n=20, total=7, consistency=7, knee_src="knee
             metrics={"knee": dict(score=7, cons=7, uncertainty=dict(score=u, cons=u)),
                      "prep": dict(score=None, cons=None)})
 runs = []
-for i, state in enumerate(("complete", "missing", "null", "partial", "sem_only", "unscored"), 1):
+for i, state in enumerate(("complete", "missing", "null", "partial", "sem_only", "unscored", "recent1", "recent2", "latest"), 1):
     g = copy.deepcopy(base)
     if state == "missing":
         del g["uncertainty"]; del g["metrics"]["knee"]["uncertainty"]
@@ -33,7 +33,9 @@ for i, state in enumerate(("complete", "missing", "null", "partial", "sem_only",
     elif state == "unscored":
         g.update(total=None, consistency=None, uncertainty=None)
         g["metrics"]["knee"].update(score=None, cons=None, uncertainty=None)
-    runs.append(dict(session=state, date=f"2026-01-0{i}", camera="側面", score_version=SCORE_VERSION, groups=[g]))
+    if state == "latest": g.update(total=9)
+    if state == "missing": g["score_version"] = SCORE_VERSION - 1
+    runs.append(dict(session=state, date=f"2026-01-0{i}", camera="側面", score_version=g["score_version"], groups=[g]))
 history = [_entry(r, r["groups"][0]) for r in runs]
 expected = [dict(player="me", kind="FH", history=history, flags=compare(history))]
 
@@ -53,4 +55,13 @@ with tempfile.TemporaryDirectory() as tmp:
         line = next((line for line in warnings if state in line), "")
         assert "me" in line and "FH" in line and "膝蓋" in line and "不做比較" in line, line
     assert all("complete" not in line and "unscored" not in line and "準備時間" not in line for line in warnings)
+    flags = [line for line in result.stdout.splitlines() if line.startswith("  **")]
+    assert flags and any("進步" in line for line in flags)
+    before = (day.parent / "trend.json").read_bytes()
+    summary = subprocess.run([sys.executable, str(root / "tools" / "trend.py"), "--summary"],
+                             capture_output=True, check=True, encoding="utf-8").stdout.splitlines()
+    assert (day.parent / "trend.json").read_bytes() == before
+    assert summary == [line for line in result.stdout.splitlines() if " 總分 " not in line or "latest" in line], summary
+    assert next(line for line in summary if "版本不是" in line).endswith("missing")
+    for p, data in sources: assert p.read_bytes() == data
 print("trend 缺估計三組診斷、JSON 既有欄位不變：通過")

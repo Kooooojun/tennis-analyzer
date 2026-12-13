@@ -4,11 +4,12 @@
 # Input per frame: median background + the last 4 frames (BGR, 512x288); output: heatmap of the newest frame.
 # Landscape proxies run as one crop. Portrait proxies run as 4 stacked, overlapping 16:9 crops (a stretched portrait frame is out
 # of the training distribution; 3 would leave 24 px gaps) and the most confident ball wins.
-import sys, subprocess, time, pickle, types
+import io, sys, subprocess, time, pickle, types
 from pathlib import Path
 import numpy as np, cv2, torch, torch.nn as nn
 
 W_IN, H_IN, SEQ, BATCH, THRE = 512, 288, 4, 16, 0.5
+MAX_SELECT_RANGES = 128  # Bound FFmpeg expression depth and leave room in Windows command lines.
 WEIGHTS = Path(__file__).resolve().parent.parent / "models" / "balltrack_best.pth"
 
 
@@ -85,6 +86,54 @@ def window_mask(windows, n):
     return mask
 
 
+def is_cfr_proxy(src, w, h, n):
+    # Average and nominal rates can agree even when individual timestamps are uneven.
+    entries = "packet=pts:stream=codec_name,width,height,time_base,avg_frame_rate,r_frame_rate,start_pts,duration_ts,nb_frames"
+    try:
+        if not Path(src).is_file(): return False
+        probe = subprocess.run(["ffprobe", "-v", "error", "-f", "mov", "-select_streams", "v", "-show_entries", entries,
+                                "-of", "compact", "-i", src], capture_output=True, timeout=30)
+        if probe.returncode or probe.stderr: return False
+        rows = io.BytesIO(probe.stdout)
+        streams = [dict(field.split(b"=", 1) for field in row.strip().split(b"|")[1:])
+                   for row in rows if row.startswith(b"stream|")]
+        if len(streams) != 1: return False
+        s = streams[0]
+        expected = {b"codec_name": b"h264", b"width": str(w).encode(), b"height": str(h).encode(),
+                    b"avg_frame_rate": b"60/1", b"r_frame_rate": b"60/1", b"start_pts": b"0", b"nb_frames": str(n).encode()}
+        if any(s.get(key) != value for key, value in expected.items()): return False
+        units, ticks = map(int, s[b"time_base"].split(b"/"))
+        if units != 1 or ticks <= 0 or ticks % 60: return False
+        step = ticks // 60
+        if int(s[b"duration_ts"]) != n * step: return False
+        seen = np.zeros(n, bool)
+        rows.seek(0)
+        for row in rows:
+            if not row.startswith(b"packet|"): continue
+            frame, remainder = divmod(int(row.removeprefix(b"packet|pts=")), step)
+            if remainder or not 0 <= frame < n or seen[frame]: return False
+            seen[frame] = True
+        return seen.all()
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError):
+        return False
+
+
+def sparse_decode(src, w, h, needed):
+    n = len(needed)
+    if n < 2 or Path(src).suffix.lower() != ".mp4": return None, []
+    if np.count_nonzero(needed) + int(not needed[-1]) > n // 2: return None, []
+    selected = needed.copy()
+    selected[-1] = True  # Read the last frame even when no model input needs it.
+    edges = np.flatnonzero(np.diff(selected, prepend=False, append=False))
+    if len(edges) > 2 * MAX_SELECT_RANGES or not is_cfr_proxy(src, w, h, n): return None, []
+    ranges = [f"between(n,{start},{stop - 1})" for start, stop in edges.reshape(-1, 2)]
+    ranges.append(f"gte(n,{n})")  # Expose unexpected frames instead of silently masking them.
+    # FFmpeg 9 caps expression depth at 100. Group the sums so all 128 ranges and the extra-frame check fit.
+    groups = ["(" + "+".join(ranges[i:i + 16]) + ")" for i in range(0, len(ranges), 16)]
+    # select clears the frame rate. Pack its output on a 60 Hz grid so FFmpeg neither fills gaps nor defaults to 25 fps.
+    return np.flatnonzero(selected), ["-vf", "select='" + "+".join(groups) + "',settb=1/60,setpts=N", "-r", "60"]
+
+
 def main(src, out, device=None, windows=None):
     cap = cv2.VideoCapture(src); W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)); N = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if not (W and H): sys.exit(f"cannot read {src}")
@@ -129,38 +178,44 @@ def main(src, out, device=None, windows=None):
         del indices[:n]
         done += n
 
-    p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", src, "-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE)
+    decode_indices, decode = sparse_decode(src, W, H, needed[:N]) if windows is not None else (None, [])
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", src, "-an", *decode, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     first, got = True, 0
-    while True:
-        b = p.stdout.read(W * H * 3)
-        if len(b) < W * H * 3: break
-        im = np.frombuffer(b, np.uint8).reshape(H, W, 3); got += 1
-        if windows is not None:
-            i = got - 1
-            if not needed[i]: continue
+    frame_bytes = W * H * 3
+    limit = len(needed) if decode_indices is None else len(decode_indices)
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as p:
+        while len(b := p.stdout.read(frame_bytes)) == frame_bytes and got < limit:
+            i = got if decode_indices is None else decode_indices[got]
+            got += 1
+            if windows is not None and not needed[i]: continue
+            im = np.frombuffer(b, np.uint8).reshape(H, W, 3)
+            if windows is not None:
+                for ci, c in enumerate(crops):
+                    f = rs(im, c)
+                    if i == 0: history[ci] += [f] * (SEQ - 1)
+                    history[ci].append(f); history[ci] = history[ci][-SEQ:]
+                    if mask[i]: bufs[ci].append(history[ci].copy())
+                if mask[i]: indices.append(i)
+                if len(indices) >= BATCH: flush(BATCH)
+                continue
             for ci, c in enumerate(crops):
                 f = rs(im, c)
-                if i == 0: history[ci] += [f] * (SEQ - 1)
-                history[ci].append(f); history[ci] = history[ci][-SEQ:]
-                if mask[i]: bufs[ci].append(history[ci].copy())
-            if mask[i]: indices.append(i)
-            if len(indices) >= BATCH: flush(BATCH)
-            continue
-        for ci, c in enumerate(crops):
-            f = rs(im, c)
-            if first: bufs[ci] += [f] * (SEQ - 1)  # pad the start with frame 0, like the original (max(0, j))
-            bufs[ci].append(f)
-        first = False
-        if len(bufs[0]) >= BATCH + SEQ - 1: flush(BATCH)
+                if first: bufs[ci] += [f] * (SEQ - 1)  # pad the start with frame 0, like the original (max(0, j))
+                bufs[ci].append(f)
+            first = False
+            if len(bufs[0]) >= BATCH + SEQ - 1: flush(BATCH)
+        p.stdout.close()
+        rc = p.wait()
+    if rc or b or (decode_indices is not None and got != limit) or (N and not got):
+        sys.exit(f"ffmpeg failed decoding {src} after {got} frames")  # prep would retain a truncated cache
     if windows is None:
         if len(bufs[0]) > SEQ - 1: flush(len(bufs[0]) - (SEQ - 1))
     elif indices: flush(len(indices))
-    p.stdout.close()
-    if p.wait(): sys.exit(f"ffmpeg failed decoding {src} after {got} frames")  # a truncated ball.npy would be cached by prep.sh forever
-    res = res[:got]; res[~mask[:got]] = np.nan
+    total = got if decode_indices is None else N
+    res = res[:total]; res[~mask[:total]] = np.nan
     np.save(out, res)
     ok = ~np.isnan(res[:, 0])
-    print(f"{got} frames, ball found in {int(ok.sum())} ({100 * ok.mean():.0f}%), {1000 * (time.time() - t0) / max(got, 1):.1f} ms/frame")
+    print(f"{total} frames, ball found in {int(ok.sum())} ({100 * ok.mean():.0f}%), {1000 * (time.time() - t0) / max(total, 1):.1f} ms/frame")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,14 @@
 # 明列方向嚴格核對，舊文字的否定與練習指令不冒充已觀察的變化。
 import copy
+import json
+import runpy
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
-from check_findings import check
+import common
+from check_findings import ChangeHistory, check
 from trend import _entry, compare
 
 
@@ -27,7 +32,10 @@ def errors(text, runs=noise, metric='total', **cite):
     group = runs[-1]['groups'][0]
     value = group.get(metric) if metric in group else group['metrics'][metric][cite.get('stat', 'score')]
     finding = dict(title=text, cite=[dict(kind='FH', metric=metric, value=value, **cite)])
-    return check(dict(findings=[finding]), [], runs[-1], runs=runs)
+    notes = dict(findings=[finding])
+    expected = check(notes, [], runs[-1], runs=runs)
+    assert check(notes, [], runs[-1], runs=ChangeHistory(runs)) == expected
+    return expected
 
 
 failures = []
@@ -154,3 +162,112 @@ expect_claim('未具名更穩維持原本的一致性判斷', '更穩', shared,
              [dict(kind='FH', metric='total', value=6)], False)
 assert not failures, failures
 print('方向引用、否定句與練習指令核對通過')
+
+
+def check_history_equivalence():
+    older = [run(name, "2026-01-01", value, value) for name, value in zip("dbac", [4, 4, 10, 4])]
+    recent = run("g", "2026-01-03", 10, 10)
+    latest = run("h", "2026-01-03", 6, 6)
+    future = run("i", "2026-01-03", 10, 10)
+
+    def claims(history, metric="total", stat="score", reason=None):
+        candidates = [future, *history, latest]
+        cite = dict(kind="FH", metric=metric, value=6, stat=stat, change="up")
+        notes = dict(findings=[dict(title="方向檢核", cite=[cite])])
+        expected = check(notes, [], latest, runs=candidates)
+        assert check(notes, [], latest, runs=ChangeHistory(candidates)) == expected
+        if reason is None:
+            assert not expected, expected
+        else:
+            assert len(expected) == 1 and reason in expected[0], expected
+
+    claims(older)
+    claims([*older, recent], reason="在誤差內")
+    claims([*older, dict(recent, camera="正面")])
+    claims([*older, dict(recent, date="未填")])
+    claims([*older, dict(recent, session="h", date="2026-01-02")])
+    for change in (dict(n=9), dict(knee_src="knee3d"), dict(score_version=9), dict(score_version=None),
+                   dict(player="white"), dict(kind="BH")):
+        claims([*older, dict(recent, groups=[dict(recent["groups"][0], **change)])])
+
+    group = recent["groups"][0]
+    knee = group["metrics"]["knee"]
+    for extra in (knee, dict(knee, score=None)):
+        incompatible = dict(recent, groups=[dict(group, metrics={"knee": knee, "prep": extra})])
+        claims([*older, incompatible])
+        claims([*older, incompatible], "consistency")
+        claims([*older, incompatible], "knee", "cons", reason="在誤差內")
+    incompatible = dict(recent, groups=[dict(group, metrics={"knee": knee, "prep": knee})])
+    claims([*older, incompatible], "form")
+    claims([*older, incompatible], "uncapped")
+    absent = dict(recent, groups=[dict(group, total=None, form=None, metrics={})])
+    claims([*older, absent], "knee", "cons")
+    missing = dict(recent, groups=[dict(group, uncertainty=None)])
+    claims([*older, missing], reason="沒有足夠的誤差估計")
+    no_cons_sem = dict(knee, uncertainty={"score": knee["uncertainty"]["score"], "cons": None})
+    claims([*older, dict(recent, groups=[dict(group, metrics={"knee": no_cons_sem})])],
+           "knee", "cons", reason="沒有足夠的誤差估計")
+    duplicate = dict(recent, groups=[dict(group, total=4), group])
+    claims([*older, duplicate])
+    malformed = dict(recent, session="g", date="2026-02-01", groups=[dict(group, metrics=None)])
+    claims([*older, malformed])
+    for source in [*older, latest]:
+        power_group = source["groups"][0]
+        power_group["power"] = power_group["total"]
+        power_group["uncertainty"]["power"] = power_group["uncertainty"]["total"]
+        power_group["metrics"]["wrist_speed"] = dict(power_group["metrics"]["knee"], cons=None)
+    power_group = dict(group, power=10, uncertainty={**group["uncertainty"], "power": group["uncertainty"]["total"]},
+                       metrics={"knee": knee, "leg_load": dict(knee, cons=None)})
+    claims([*older, dict(recent, groups=[power_group])], "power")
+
+
+check_history_equivalence()
+
+
+def check_site_history_reads():
+    n = 128
+    reads = []
+    history_accesses = 0
+    load = common.load
+
+    class ScoreSource(dict):
+        def get(self, key, default=None):
+            nonlocal history_accesses
+            history_accesses += key == "session"
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            nonlocal history_accesses
+            history_accesses += key == "session"
+            return super().__getitem__(key)
+
+    def count_reads(path, default=None):
+        result = load(path, default)
+        if path.name != "scores.json":
+            return result
+        reads.append(path)
+        return ScoreSource(result)
+
+    script = common.ROOT / "tools" / "build_site.py"
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        sessions = root / "web" / "sessions"
+        for i in range(n):
+            directory = sessions / f"synthetic-{i:03}"
+            directory.mkdir(parents=True)
+            # All sessions on the same day: directory/session order breaks the tie.
+            value = 8 if i % 2 else 4
+            common.save(directory / "scores.json", run(directory.name, "2026-01-01", value, value))
+            common.save(directory / "strokes.json", [dict(id=1, kind="FH", video="v1", src="clip.mp4", frames=[])])
+            if i:
+                cite = dict(kind="FH", metric="total", value=value, change="up" if i % 2 else "down")
+                common.save(directory / "notes.json", dict(findings=[dict(title="跨場檢核", cite=[cite])]))
+        with patch.object(common, "ROOT", root), patch.object(common, "load", count_reads):
+            runpy.run_path(str(script))
+        manifest = (sessions / "manifest.js").read_text(encoding="utf-8").split(";")[0]
+        assert len(json.loads(manifest.split("=", 1)[1])) == n
+        assert len(reads) == len(set(reads)) == n
+        assert history_accesses <= 6 * n, (history_accesses, n)
+
+
+check_site_history_reads()
