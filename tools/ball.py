@@ -128,8 +128,10 @@ def sparse_decode(src, w, h, needed):
     if len(edges) > 2 * MAX_SELECT_RANGES or not is_cfr_proxy(src, w, h, n): return None, []
     ranges = [f"between(n,{start},{stop - 1})" for start, stop in edges.reshape(-1, 2)]
     ranges.append(f"gte(n,{n})")  # Expose unexpected frames instead of silently masking them.
+    # FFmpeg 9 caps expression depth at 100. Group the sums so all 128 ranges and the extra-frame check fit.
+    groups = ["(" + "+".join(ranges[i:i + 16]) + ")" for i in range(0, len(ranges), 16)]
     # select clears the frame rate. Pack its output on a 60 Hz grid so FFmpeg neither fills gaps nor defaults to 25 fps.
-    return np.flatnonzero(selected), ["-vf", "select='" + "+".join(ranges) + "',settb=1/60,setpts=N", "-r", "60"]
+    return np.flatnonzero(selected), ["-vf", "select='" + "+".join(groups) + "',settb=1/60,setpts=N", "-r", "60"]
 
 
 def main(src, out, device=None, windows=None):
