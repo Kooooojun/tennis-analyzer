@@ -43,6 +43,23 @@ for(const engine of [chromium,webkit]){
   return {page,requests,trendRequests,errors,max:()=>maxActive};
  };
  try{
+  writeCatalog();
+  const latestChoice=await browser.newPage();latestChoice.setDefaultTimeout(5000);
+  let initial;await latestChoice.route('**/new-tie/data.js*',r=>{initial=r;});
+  const loading=latestChoice.waitForRequest('**/new-tie/data.js*');
+  await latestChoice.goto(`http://127.0.0.1:${server.address().port}/index.html`,{waitUntil:'domcontentloaded'});
+  await loading;await latestChoice.locator('#homeLink').click();
+  await latestChoice.locator('#home a[data-day="new-tie"][data-p="amy"]').click();
+  await latestChoice.locator('#sessionStatus').filter({hasText:'場次載入中'}).waitFor();await initial.continue();
+  await latestChoice.locator('#strokes button.cur').waitFor();
+  const picked=await latestChoice.locator('#players button.on').getAttribute('data-p'),stroke=await latestChoice.locator('#strokes button.cur').getAttribute('data-id');
+  await latestChoice.locator('#secNotes .sec-btn').click();await latestChoice.locator('#noteIn').fill('amy 的第一拍');await latestChoice.locator('#noteAdd').click();
+  await latestChoice.locator('#players button[data-p="ALL"]').click();await latestChoice.locator('#strokes button[data-id="1"]').click();
+  const zedNotes=await latestChoice.locator('#notes li span').allTextContents();
+  await latestChoice.locator('#strokes button[data-id="0"]').click();
+  const amyNotes=await latestChoice.locator('#notes li span').allTextContents();
+  assert.deepEqual({picked,stroke,amyNotes,zedNotes},{picked:'amy',stroke:'0',amyNotes:['amy 的第一拍'],zedNotes:[]},'the chosen player must own the current stroke and its note');
+  await latestChoice.close();
   for(const origin of ['secDays','home']){
   writeCatalog();
   const cancelled=await browser.newPage();
@@ -61,15 +78,23 @@ for(const engine of [chromium,webkit]){
   assert.equal(await cancelled.evaluate(()=>visible().length),1);await cancelled.keyboard.press('ArrowDown');assert.equal(await cancelled.evaluate(()=>S.day),'older');
   await cancelled.waitForTimeout(900);assert.equal(await cancelled.evaluate(()=>DAY),'older');await cancelled.close();
   }
-  writeCatalog(catalogRows(),true);const earlyRetry=await browser.newPage(),catalogAttempts=[];
-  earlyRetry.setDefaultTimeout(5000);earlyRetry.on('request',r=>{if(r.url().includes('/catalog.js'))catalogAttempts.push(r.url());});
-  await earlyRetry.route('**/data.js*',async r=>{await new Promise(resolve=>setTimeout(resolve,700));await r.continue();});
-  await earlyRetry.goto(`http://127.0.0.1:${server.address().port}/index.html#home`,{waitUntil:'commit'});await earlyRetry.locator('#catalogError').waitFor();
-  assert.equal(await earlyRetry.evaluate(()=>!!ALL_WAIT),true,'retry must happen while the fallback is still loading');
-  await earlyRetry.locator('#catalogError button').click();await earlyRetry.waitForFunction(()=>!CATALOG_WAIT&&!!document.querySelector('#catalogError'));
-  assert.equal(catalogAttempts.length,2,'a failed retry must issue a request and remain recoverable');
-  writeCatalog();await earlyRetry.locator('#catalogError button').click();await earlyRetry.waitForFunction(()=>!!catalogDays);
-  assert.equal(catalogAttempts.length,3,'retry during fallback must issue a new catalog request');await earlyRetry.close();
+  for(const origin of ['home','secDays']){
+   writeCatalog(catalogRows(),true);const earlyRetry=await browser.newPage(),catalogAttempts=[];
+   earlyRetry.setDefaultTimeout(5000);earlyRetry.on('request',r=>{if(r.url().includes('/catalog.js'))catalogAttempts.push(r.url());});
+   let held;await earlyRetry.route('**/undated/data.js*',r=>{held=r;});
+   const fallback=earlyRetry.waitForRequest('**/undated/data.js*');
+   await earlyRetry.goto(`http://127.0.0.1:${server.address().port}/index.html#${origin==='home'?'home':'dolder'}`,{waitUntil:'domcontentloaded'});
+   if(origin==='secDays')await earlyRetry.locator('#secDays .sec-btn').click();
+   await fallback;await earlyRetry.locator('#catalogError button').click();await earlyRetry.locator('#catalogError').waitFor();
+   assert.equal(catalogAttempts.length,2,'a failed retry must issue a request and remain recoverable');
+   writeCatalog();await earlyRetry.locator('#catalogError button').click();await earlyRetry.waitForFunction(()=>!!catalogDays);
+   assert.equal(catalogAttempts.length,3,'retry during fallback must issue a new catalog request');
+   await earlyRetry.locator(`#${origin} a[data-day="new-large"][data-p="amy"]`).click();
+   await earlyRetry.locator('#players button.on').waitFor();await held.continue();
+   await earlyRetry.waitForFunction(()=>SESSION_LOADED.size===8&&!globalBusy);
+   assert.match(await earlyRetry.locator('#h1Sub').textContent(),/new-large/);
+   assert.equal(await earlyRetry.locator('#players button.on').getAttribute('data-p'),'amy');await earlyRetry.close();
+  }
   for(const damaged of [{total:'7'},{uncertainty:{total:{ci:'bad'}}},{uncertainty:{total:{ci:[6,'8']}}}]){
    writeCatalog();const target=sessions.find(s=>s.id==='new-large'),file=path.join(root,'sessions','new-large','data.js');
    fs.writeFileSync(file,data({...target,scores:{groups:target.scores.groups.map(g=>({...g,...damaged}))}}));

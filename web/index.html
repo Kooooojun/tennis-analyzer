@@ -2064,8 +2064,9 @@ async function route(){
       await needSession(m[1]); if(run!==routeRun) return; refreshSessionDates();
     }
     if(chosen!==null) pfilter=DAYS[m[1]].players.includes(chosen)?chosen:"ALL";
-    if(defaultDay===m[1]&&!S) pfilter=topPlayer(m[1]); defaultDay=null;
+    else if(defaultDay===m[1]&&!S) pfilter=topPlayer(m[1]);
   }
+  defaultDay=null;
   routePending=false; document.querySelector("main").inert=false;
   document.getElementById("sessionError")?.remove(); sessionFailures();
   document.querySelector("main").hidden=$("lead").hidden=$("players").hidden=home; $("home").hidden=!home; $("sub").hidden=!home;  // 一場一頁：header 只留一行（回首頁、日期、球員切換），場次說明在「分數與走勢」
@@ -2099,14 +2100,13 @@ addEventListener("hashchange",route);
 let globalBusy=false, compareBuilt=false;
 async function globalViews(){
   if(!$("home").hidden||isOpen("secScores")) needTrend();
-  if(globalBusy) return;
-  globalBusy=true;
+  const run=Symbol(); globalBusy=run;  // 重試成功的目錄可先畫，不必等舊的全量載入
   const view=()=>$("home").hidden?(isOpen("secScores")||isOpen("secCompare")?"full":"days"):"home", requested=view();
   try{
     await (requested==="full"?needAllSessions():needCatalog());
-    if(view()!==requested) return;
+    if(globalBusy!==run||view()!==requested) return;
     if(!$("home").hidden||isOpen("secScores")) await needTrend();
-    if(routePending||view()!==requested) return;
+    if(globalBusy!==run||routePending||view()!==requested) return;
     if(!$("home").hidden) drawHome();
     else if(S&&!document.querySelector("main").hidden){
       if(isOpen("secDays")) drawDays();
@@ -2116,8 +2116,8 @@ async function globalViews(){
         drawPresets(); if(A) $("selA").value=sKey(A); if(B) $("selB").value=sKey(B);
       }
     }
-  }catch(e){ sessionError(e.message,globalViews); }
-  finally{ globalBusy=false; if(view()!==requested) globalViews(); }
+  }catch(e){ if(globalBusy===run) sessionError(e.message,globalViews); }
+  finally{ if(globalBusy===run){ globalBusy=false; if(view()!==requested) globalViews(); } }
 }
 
 // ---------- 玩家首頁: sessions per player + long-term trend (web/sessions/trend.json) ----------
