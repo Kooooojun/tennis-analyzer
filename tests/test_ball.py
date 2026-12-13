@@ -91,6 +91,8 @@ class BatchTests(unittest.TestCase):
                 with self.subTest(windows=windows), patch.object(ball.cv2, "resize", wraps=ball.cv2.resize) as resize, \
                         patch.object(ball.subprocess, "Popen", side_effect=self.record_decode):
                     ball.main(str(src), d / "window.npy", "cpu", windows)
+                    self.assertNotIn("-fps_mode", self.commands[-1])  # unavailable on FFmpeg 4.4
+                    self.assertNotIn("-vsync", self.commands[-1])  # removed in FFmpeg 9
                     self.assertEqual(sum(self.stdout_chunks), sent * 128 * 72 * 3)
                     self.assertEqual(resize.call_count, 25 + needed)
                     self.assertEqual([len(x) for x in Fake.batches], [16, 6] if sent == 28 else [1])
@@ -171,8 +173,10 @@ class BatchTests(unittest.TestCase):
 
     def test_vfr_with_sixty_fps_metadata_uses_full_pipe(self):
         # Keep duration and both advertised rates at 60 fps while moving one timestamp off the grid.
-        src = self.clip(options=["-vf", r"settb=1/60000,setpts=PTS+20*eq(N\,20)", "-enc_time_base", "1/60000",
-                                 "-vsync", "0", "-bf", "0", "-bsf:v", "setts=duration=1000"])
+        cfr = self.clip(options=["-bf", "0", "-video_track_timescale", "60000"])
+        src = self.d / "vfr.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(cfr), "-c", "copy",
+                        "-bsf:v", r"setts=ts=TS+20*eq(N\,20)", str(src)], check=True)
         with patch.object(ball, "Net", Fake), patch.object(ball, "load_weights"), \
                 patch.object(ball.subprocess, "Popen", side_effect=self.record_decode):
             Fake.batches = []

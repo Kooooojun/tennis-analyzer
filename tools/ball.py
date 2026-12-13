@@ -128,7 +128,8 @@ def sparse_decode(src, w, h, needed):
     if len(edges) > 2 * MAX_SELECT_RANGES or not is_cfr_proxy(src, w, h, n): return None, []
     ranges = [f"between(n,{start},{stop - 1})" for start, stop in edges.reshape(-1, 2)]
     ranges.append(f"gte(n,{n})")  # Expose unexpected frames instead of silently masking them.
-    return np.flatnonzero(selected), ["-vf", "select='" + "+".join(ranges) + "'", "-vsync", "0"]
+    # select clears the frame rate. Pack its output on a 60 Hz grid so FFmpeg neither fills gaps nor defaults to 25 fps.
+    return np.flatnonzero(selected), ["-vf", "select='" + "+".join(ranges) + "',settb=1/60,setpts=N", "-r", "60"]
 
 
 def main(src, out, device=None, windows=None):
